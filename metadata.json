@@ -1,0 +1,6 @@
+{
+  "name": "البوابة الرقمية الرسمية لحكومة RP GRAND KSA1",
+  "description": "المنصة الحكومية الرسمية لحكومة RP GRAND KSA1 ومؤسسة وسيط المملكة — القرارات والمراسيم، المكتبة التشريعية، دليل الوزارات، بوابة التظلمات، ومنصة التوظيف والاختبارات الوزارية.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
