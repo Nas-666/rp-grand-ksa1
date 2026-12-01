@@ -1,3 +1,4 @@
+import { deriveParallelTitle } from '../src/utils/ministerPositions.ts';
 import { db } from './db.ts';
 import {
   deriveSingleRankRole,
@@ -889,7 +890,7 @@ async function runPullEmployeesFromAppsScript(): Promise<{
 
   try {
     const apiKey = getConfiguredAppsScriptKey();
-    const candidateActions: Array<string | null> = ['get_all', 'getAll', null, 'list', 'read', 'employees', 'get'];
+    const candidateActions: Array<string | null> = ['get_all', 'getAll', null];
     let parsed: { ok: true; data: unknown } | { ok: false; error: string } = {
       ok: false,
       error: 'تعذر جلب البيانات من Apps Script.',
@@ -912,7 +913,7 @@ async function runPullEmployeesFromAppsScript(): Promise<{
       const res = await fetch(url.toString(), {
         method: 'GET',
         redirect: 'follow',
-        signal: AbortSignal.timeout(18000),
+        signal: AbortSignal.timeout(6000),
       });
 
       parsed = await parseAppsScriptResponse(res, 'GET');
@@ -1108,8 +1109,8 @@ async function runPullEmployeesFromAppsScript(): Promise<{
         const rawParallel = String(
           pickField(row, ['الصفة الموازية', 'parallel_title', 'parallelTitle', 'المنصب']) || ''
         ).trim();
-        const parallelTitle =
-          rawParallel || (gameId === '311302' && resolved.rank_level === 26 ? 'وسيط المملكة' : resolved.title);
+        const ministrySlug = ministries.find((m) => m.id === ministryId)?.slug ?? null;
+        const parallelTitle = deriveParallelTitle(ministrySlug, resolved.rank_level) || rawParallel || resolved.title;
 
         const rawApproval = String(
           pickField(row, ['حالة الموافقة', 'approval_status', 'approvalStatus']) || 'موافق عليه'
@@ -1123,17 +1124,7 @@ async function runPullEmployeesFromAppsScript(): Promise<{
         db.prepare(
           `INSERT INTO users (game_id, full_name, role, title, ministry_id, rank_level, status, is_preassigned, ministry_verified, parallel_title, approval_status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-           ON CONFLICT(game_id) DO UPDATE SET
-             full_name = excluded.full_name,
-             role = CASE WHEN users.role IN ('supreme_admin', 'admin_game') THEN users.role ELSE excluded.role END,
-             title = excluded.title,
-             ministry_id = excluded.ministry_id,
-             rank_level = excluded.rank_level,
-             status = excluded.status,
-             is_preassigned = excluded.is_preassigned,
-             ministry_verified = excluded.ministry_verified,
-             parallel_title = excluded.parallel_title,
-             approval_status = excluded.approval_status`
+           ON CONFLICT(game_id) DO NOTHING`
         ).run(
           gameId,
           fullName,
