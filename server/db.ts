@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { INITIAL_173_EMPLOYEES } from './employeesSeed.ts';
 import { deriveSingleRankRole } from './rbac.ts';
+import { deriveParallelTitle } from '../src/utils/ministerPositions.ts';
 
 const dataDir = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(dataDir)) {
@@ -1322,6 +1323,54 @@ function seedCoreStructureAndNinePortals() {
       db.prepare(
         `INSERT INTO system_settings (setting_key, setting_value, updated_at)
          VALUES ('prompt9_sync_v9', '1', datetime('now'))
+         ON CONFLICT(setting_key) DO UPDATE SET setting_value = '1', updated_at = datetime('now')`
+      ).run();
+    })();
+  }
+
+  // 10. Prompt 10 Sync: single source of truth for titles, 11 portals, no Crown Prince entity,
+  //     Government = legislative authority.
+  const prompt10Sync = db
+    .prepare("SELECT setting_value FROM system_settings WHERE setting_key = 'prompt10_sync_v10'")
+    .get() as { setting_value: string } | undefined;
+
+  if (!prompt10Sync) {
+    db.transaction(() => {
+      // Restore ranks that were wrongly downgraded by sheet pulls (seed is site master)
+      const rank26 = db.prepare(
+        "UPDATE users SET rank_level = 26, title = 'وزير دولة', role = 'minister' WHERE game_id = ? AND rank_level < 26 AND status = 'active'"
+      );
+      for (const emp of INITIAL_173_EMPLOYEES) {
+        if (emp.rankName === 'وزير الدولة') rank26.run(emp.gameId);
+      }
+
+      // No Crown Prince institution anywhere
+      db.prepare("UPDATE users SET ministry_id = NULL WHERE ministry_id IN (SELECT id FROM ministries WHERE name LIKE '%ولي العهد%' OR slug LIKE '%crown%')").run();
+      db.prepare("DELETE FROM ministries WHERE name LIKE '%ولي العهد%' OR slug LIKE '%crown%'").run();
+
+      // Government is the legislative authority
+      db.prepare(
+        "UPDATE ministries SET description = 'الحكومة هي السلطة التشريعية — رئيس الحكومة ونائبه ووزراء الدولة ووسيط المملكة للمراقبة والوساطة.' WHERE slug = 'government-cabinet'"
+      ).run();
+    })();
+
+    seedMinisterCorrectionsAndParallelTitles();
+
+    db.transaction(() => {
+      // One truth: parallel_title always derives from (ministry, rank) unless an acting marker exists
+      const rows = db
+        .prepare(
+          `SELECT u.id, u.rank_level, m.slug AS slug FROM users u
+           LEFT JOIN ministries m ON m.id = u.ministry_id
+           WHERE COALESCE(u.admin_notes, '') NOT LIKE 'ACTING_FOR:%'`
+        )
+        .all() as Array<{ id: number; rank_level: number; slug: string | null }>;
+      const upd = db.prepare('UPDATE users SET parallel_title = ? WHERE id = ?');
+      for (const r of rows) upd.run(deriveParallelTitle(r.slug, r.rank_level), r.id);
+
+      db.prepare(
+        `INSERT INTO system_settings (setting_key, setting_value, updated_at)
+         VALUES ('prompt10_sync_v10', '1', datetime('now'))
          ON CONFLICT(setting_key) DO UPDATE SET setting_value = '1', updated_at = datetime('now')`
       ).run();
     })();

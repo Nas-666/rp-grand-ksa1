@@ -574,6 +574,7 @@ export function SupremeAdminPanel({
       u.full_name.toLowerCase().includes(q) ||
       u.game_id.toLowerCase().includes(q) ||
       u.title.toLowerCase().includes(q) ||
+      ((u as { display_title?: string }).display_title || '').toLowerCase().includes(q) ||
       rankName.includes(q) ||
       String(u.rank_level) === q
     );
@@ -2186,6 +2187,9 @@ function UserEditorRow({
         <div className="flex flex-wrap items-center gap-3">
           <span className="font-mono text-sm font-bold text-[#D4AF37]">ID: {user.game_id}</span>
           <span className="font-display text-sm font-bold text-neutral-50">{user.full_name}</span>
+          <span className="text-[11px] font-semibold text-[#E2C26D]">
+            {(user as { display_title?: string }).display_title || user.title}
+          </span>
           <span className="text-neutral-400">{getRoleLabel(user.role)}</span>
           <span
             className={

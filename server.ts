@@ -55,6 +55,8 @@ import {
   validateAppsScriptUrl,
 } from './server/appsScript.ts';
 
+import { deriveParallelTitle } from './src/utils/ministerPositions.ts';
+
 dotenv.config();
 initDatabase();
 
@@ -160,6 +162,57 @@ function recordEmployeeArchiveAndSyncCitizen(params: {
   } else if (params.moveToEmployee) {
     db.prepare('DELETE FROM citizens WHERE game_id = ?').run(params.gameId);
   }
+
+  // Succession: leader leaves -> deputy becomes acting; leader (re)appointed -> acting ends.
+  if (params.ministryId) {
+    const exitAction = ['departed', 'dismissed', 'resigned'].includes(params.actionType);
+    if (exitAction && (params.rankLevel ?? 0) >= 26) {
+      applyDeputySuccession(params.ministryId, params.gameId);
+    } else if (!exitAction && (params.rankLevel ?? 0) >= 26) {
+      endActingSuccession(params.ministryId, params.gameId);
+    }
+  }
+}
+
+const NO_DEPUTY_SLUGS = new Set(['royal-court', 'king-advisor', 'ombudsman']);
+
+function applyDeputySuccession(ministryId: number, leaverGameId: string) {
+  const min = db.prepare('SELECT slug, leader_title FROM ministries WHERE id = ?').get(ministryId) as
+    | { slug: string; leader_title: string }
+    | undefined;
+  if (!min || NO_DEPUTY_SLUGS.has(min.slug)) return;
+  const deputyRank = min.slug === 'government-cabinet' ? 27 : 25;
+  const deputy = db
+    .prepare(
+      `SELECT id, full_name FROM users
+       WHERE ministry_id = ? AND rank_level = ? AND status = 'active' AND game_id != ?
+       ORDER BY id ASC LIMIT 1`
+    )
+    .get(ministryId, deputyRank, leaverGameId) as { id: number; full_name: string } | undefined;
+  if (!deputy) return;
+  const leaderTitle = deriveParallelTitle(min.slug, deputyRank + 1) || min.leader_title;
+  db.prepare(
+    `UPDATE users SET parallel_title = ?, admin_notes = 'ACTING_FOR:' || ? WHERE id = ?`
+  ).run(`قائم بأعمال ${leaderTitle} (مؤقت)`, leaverGameId, deputy.id);
+  db.prepare('UPDATE ministries SET leader_name = ? WHERE id = ?').run(deputy.full_name, ministryId);
+}
+
+function endActingSuccession(ministryId: number, newLeaderGameId: string) {
+  const min = db.prepare('SELECT slug FROM ministries WHERE id = ?').get(ministryId) as { slug: string } | undefined;
+  if (!min || NO_DEPUTY_SLUGS.has(min.slug)) return;
+  const rows = db
+    .prepare("SELECT id, rank_level FROM users WHERE ministry_id = ? AND admin_notes LIKE 'ACTING_FOR:%'")
+    .all(ministryId) as Array<{ id: number; rank_level: number }>;
+  for (const r of rows) {
+    db.prepare("UPDATE users SET parallel_title = ?, admin_notes = '' WHERE id = ?").run(
+      deriveParallelTitle(min.slug, r.rank_level),
+      r.id
+    );
+  }
+  const leader = db.prepare('SELECT full_name FROM users WHERE game_id = ?').get(newLeaderGameId) as
+    | { full_name: string }
+    | undefined;
+  if (leader) db.prepare('UPDATE ministries SET leader_name = ? WHERE id = ?').run(leader.full_name, ministryId);
 }
 
 function applyPendingDailyUpdates(actorName: string): { appliedCount: number; errors: string[] } {
@@ -319,7 +372,8 @@ function applyPendingDailyUpdates(actorName: string): { appliedCount: number; er
 // ============================================================================
 
 app.get('/api/public/overview', async (_req, res) => {
-  await pullEmployeesIfStale(20000);
+  // Never block a public request on the external sheet (caused upstream request timeout).
+  void pullEmployeesIfStale(60000).catch(() => undefined);
   const decrees = db
     .prepare(
       `SELECT id, decree_number, title, category, issuing_authority, summary, content,
@@ -381,13 +435,10 @@ app.get('/api/public/overview', async (_req, res) => {
     }
   }
 
-  const ministries = rawMinistries.map((m) => ({
-    ...m,
-    deputy_name:
-      m.slug === 'royal-court' || m.slug === 'king-advisor' || m.slug === 'ombudsman'
-        ? ''
-        : deputyMap.get(m.id) || '',
-  }));
+  const ministries = rawMinistries.map((m) => {
+    if (NO_DEPUTY_SLUGS.has(m.slug)) return m; // no deputy field for King, Advisors, Ombudsman
+    return { ...m, deputy_name: deputyMap.get(m.id) || '' };
+  });
 
   const ranks = db
     .prepare('SELECT rank_number, rank_name, updated_at FROM gov_ranks ORDER BY rank_number ASC')
@@ -5884,14 +5935,22 @@ app.get('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (_re
               u.rank_level, r.rank_name, u.status, u.training_date, u.admin_notes,
               u.is_honored, u.honor_citation, u.is_blacklisted, u.service_hours, u.badge_tier,
               u.is_preassigned, u.ministry_verified, u.pending_ministry_id,
-              u.failed_attempts, u.locked_until, u.last_seen_at, u.created_at
+              u.failed_attempts, u.locked_until, u.last_seen_at, u.created_at,
+              m.slug AS ministry_slug, COALESCE(u.parallel_title, u.title) AS parallel_title
        FROM users u
        LEFT JOIN ministries m ON m.id = u.ministry_id
        LEFT JOIN gov_ranks r ON r.rank_number = u.rank_level
        ORDER BY u.rank_level DESC, u.id ASC`
     )
-    .all();
-  res.json({ users });
+    .all() as Array<Record<string, unknown> & { ministry_slug: string | null; rank_level: number; parallel_title: string }>;
+  // Single truth: display_title is the one title used by UI and search
+  const withDisplay = users.map((u) => ({
+    ...u,
+    display_title: u.parallel_title?.startsWith('قائم بأعمال')
+      ? u.parallel_title
+      : deriveParallelTitle(u.ministry_slug, u.rank_level),
+  }));
+  res.json({ users: withDisplay });
 });
 
 app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {

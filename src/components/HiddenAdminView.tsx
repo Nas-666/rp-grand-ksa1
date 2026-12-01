@@ -712,12 +712,15 @@ export function HiddenAdminView({
     return employees.filter((emp) => {
       if (q) {
         const rankText = resolveRankName(emp.rank_level, ranks, emp.rank_name).toLowerCase();
-        const parText = (emp.parallel_title || '').toLowerCase();
+        // Single truth: the same derived title that the table displays
+        const parText = (emp.parallel_title || deriveParallelTitle(emp.ministry_slug, emp.rank_level) || '').toLowerCase();
+        const derivedText = deriveParallelTitle(emp.ministry_slug, emp.rank_level).toLowerCase();
         const match =
           emp.full_name.toLowerCase().includes(q) ||
           emp.game_id.toLowerCase().includes(q) ||
           emp.title.toLowerCase().includes(q) ||
           parText.includes(q) ||
+          derivedText.includes(q) ||
           rankText.includes(q);
         if (!match) return false;
       }
