@@ -4,13 +4,16 @@ import { apiRequest } from '../api.ts';
 import {
   type AuthUser,
   type GovRank,
+  type Ministry,
   type MinistryVerificationRequest,
   formatDateAr,
   resolveRankName,
 } from '../types.ts';
+import { EntityDocumentsPanel } from './EntityDocumentsPanel.tsx';
 
 interface CabinetPortalProps {
   authUser: AuthUser;
+  ministries: Ministry[];
   ranks: GovRank[];
   onRefreshPublic: () => void;
   onInspectMinistry?: (ministryId: number) => void;
@@ -33,6 +36,7 @@ interface OversightPortalSummary {
 
 export function CabinetPortal({
   authUser,
+  ministries,
   ranks,
   onRefreshPublic,
   onInspectMinistry,
@@ -45,9 +49,9 @@ export function CabinetPortal({
 
   const canDecideVerification =
     authUser.rank_level !== 25 &&
+    authUser.rank_level !== 29 &&
     (authUser.role === 'supreme_admin' ||
       authUser.rank_level === 30 ||
-      authUser.rank_level === 29 ||
       authUser.rank_level === 28 ||
       authUser.rank_level === 27 ||
       authUser.ministry_slug === 'ombudsman');
@@ -107,12 +111,12 @@ export function CabinetPortal({
       <div className="rounded-2xl border border-[#D4AF37]/40 bg-gradient-to-l from-[#1B0F2E] via-[#10091B] to-[#060508] p-7">
         <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1.5">
-            <p className="text-xs font-semibold text-[#D4AF37]">البوابة الثالثة — القيادة التنفيذية والمراقبة</p>
+            <p className="text-xs font-semibold text-[#D4AF37]">البوابة الثالثة — السلطة التشريعية والمراقبة</p>
             <h2 className="font-display text-2xl font-bold text-neutral-50">
-              المجلس الحكومي ومراقبة الوزارات التسع
+              المجلس الحكومي ومراقبة الوزارات والهيئات
             </h2>
             <p className="text-xs text-neutral-300 max-w-2xl leading-relaxed">
-              منصة رئاسة الحكومة ونائب رئيس الحكومة ووسيط المملكة للمراقبة الشاملة عبر جميع الوزارات والهيئات،
+              منصة رئاسة الحكومة ونائب رئيس الحكومة ومؤسسة وسيط المملكة والحكامة الإدارية للمراقبة الشاملة عبر جميع الوزارات والهيئات،
               والبت في طلبات التحقق من ارتباط الرتبة بالوزارة عند الدخول الأول.
             </p>
           </div>
@@ -202,7 +206,7 @@ export function CabinetPortal({
         <div className="flex items-center gap-2 pb-3 border-b border-[#2D1F45]">
           <Building2 className="h-4 w-4 text-[#D4AF37]" />
           <h3 className="font-display text-base font-bold text-neutral-50">
-            مراقبة البوابات التسع الرسمية
+            مراقبة البوابات الرسمية المعتمدة ({portals.length})
           </h3>
         </div>
 
@@ -248,6 +252,24 @@ export function CabinetPortal({
           ))}
         </div>
       </div>
+
+      <EntityDocumentsPanel
+        authUser={authUser}
+        ministries={ministries}
+        fixedMinistryId={
+          ministries.find((m) => m.slug === 'government-cabinet')?.id ?? authUser.ministry_id
+        }
+        allowUpload={
+          authUser.role === 'supreme_admin' ||
+          [27, 28, 30].includes(authUser.rank_level) ||
+          authUser.ministry_slug === 'government-cabinet'
+        }
+        canDelete={
+          authUser.role === 'supreme_admin' || [28, 30].includes(authUser.rank_level)
+        }
+        title="أرشيف وثائق ومحاضر المجلس الحكومي"
+        subtitle="رفع وحفظ محاضر وقرارات المجلس الحكومي (PDF / PNG / JPG / WEBP فقط)."
+      />
     </div>
   );
 }

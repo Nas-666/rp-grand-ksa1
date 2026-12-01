@@ -4,6 +4,8 @@ import {
   Award,
   BookOpen,
   Building2,
+  CheckCircle2,
+  Clock,
   Database,
   DatabaseBackup,
   Download,
@@ -19,13 +21,18 @@ import {
   Upload,
   UserPlus,
   Users,
+  XCircle,
 } from 'lucide-react';
 import { apiRequest, getAuthToken } from '../api.ts';
 import {
   type Association,
   type AuditLogEntry,
   type AuthUser,
+  type CitizenDocumentRequest,
+  type CitizenRecord,
+  type DailyUpdateItem,
   type Decree,
+  type EmployeeArchiveRecord,
   type GovRank,
   type Law,
   type Ministry,
@@ -36,6 +43,7 @@ import {
   getRoleLabel,
   isEnglishFullName,
   isUserOnline,
+  isValidNumericGameId,
   resolveRankName,
 } from '../types.ts';
 import { ExportMenu } from './ExportMenu.tsx';
@@ -113,6 +121,15 @@ function parseCsvText(raw: string): Array<Record<string, string>> {
   });
 }
 
+function deriveClientRoleFromRank(rankLevel: number, currentRole: UserRole): UserRole {
+  if (currentRole === 'admin_game' || currentRole === 'merchant' || currentRole === 'supreme_admin') {
+    return currentRole;
+  }
+  if (rankLevel === 3) return 'trainee';
+  if (rankLevel >= 25 || rankLevel === 23 || rankLevel === 21) return 'minister';
+  return 'employee';
+}
+
 export function SupremeAdminPanel({
   ministries,
   ranks,
@@ -122,6 +139,7 @@ export function SupremeAdminPanel({
   const [tab, setTab] = useState<
     | 'users'
     | 'tables'
+    | 'daily_archive'
     | 'ranks'
     | 'entities'
     | 'decrees'
@@ -133,6 +151,12 @@ export function SupremeAdminPanel({
 
   const [users, setUsers] = useState<AuthUser[]>([]);
   const [laws, setLaws] = useState<Law[]>([]);
+  const [lawReviewNotes, setLawReviewNotes] = useState<Record<number, string>>({});
+  const [pendingUpdates, setPendingUpdates] = useState<DailyUpdateItem[]>([]);
+  const [citizens, setCitizens] = useState<CitizenRecord[]>([]);
+  const [employeeArchive, setEmployeeArchive] = useState<EmployeeArchiveRecord[]>([]);
+  const [citizenDocs, setCitizenDocs] = useState<CitizenDocumentRequest[]>([]);
+  const [applyingMidnight, setApplyingMidnight] = useState(false);
   const [associations, setAssociations] = useState<Association[]>([]);
   const [suggestions, setSuggestions] = useState<Suggestion[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
@@ -166,6 +190,7 @@ export function SupremeAdminPanel({
     ministry_id: '',
     password: '',
     is_preassigned: true,
+    syncMode: 'by_rank' as 'by_rank' | 'by_title',
   });
 
   const [decreeForm, setDecreeForm] = useState({
@@ -198,6 +223,7 @@ export function SupremeAdminPanel({
     leader_title: 'وزير',
     leader_name: '',
     description: '',
+    icon_url: '',
     accepting_trainees: true,
   });
 
@@ -210,7 +236,7 @@ export function SupremeAdminPanel({
   const loadAdminData = useCallback(async () => {
     setLoading(true);
     try {
-      const [uRes, lRes, aRes, sRes, tRes, stRes] = await Promise.all([
+      const [uRes, lRes, aRes, sRes, tRes, stRes, archRes] = await Promise.all([
         apiRequest<{ users: AuthUser[] }>('/api/supreme/users'),
         apiRequest<{ laws: Law[] }>('/api/supreme/laws'),
         apiRequest<{ associations: Association[] }>('/api/admin/associations'),
@@ -222,6 +248,12 @@ export function SupremeAdminPanel({
           portal_banner_title: string;
           hero_building_image?: string;
         }>('/api/supreme/settings'),
+        apiRequest<{
+          pendingUpdates: DailyUpdateItem[];
+          citizens: CitizenRecord[];
+          archive: EmployeeArchiveRecord[];
+          citizenDocumentRequests: CitizenDocumentRequest[];
+        }>('/api/admin/daily-archive').catch(() => null),
       ]);
       setUsers(uRes.users || []);
       setLaws(lRes.laws || []);
@@ -235,6 +267,12 @@ export function SupremeAdminPanel({
         portal_banner_title: stRes.portal_banner_title || '',
         hero_building_image: stRes.hero_building_image || '',
       });
+      if (archRes) {
+        setPendingUpdates(archRes.pendingUpdates || []);
+        setCitizens(archRes.citizens || []);
+        setEmployeeArchive(archRes.archive || []);
+        setCitizenDocs(archRes.citizenDocumentRequests || []);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحميل بيانات لوحة Super Admin.');
     } finally {
@@ -285,6 +323,10 @@ export function SupremeAdminPanel({
     e.preventDefault();
     setError('');
     setNotice('');
+    if (!isValidNumericGameId(newUserForm.game_id)) {
+      setError('رقم الهوية (Game ID) يجب أن يكون أرقاماً صحيحة فقط بدون حروف أو أصفار بادئة.');
+      return;
+    }
     if (!isEnglishFullName(newUserForm.full_name)) {
       setError('يجب كتابة اسم الموظف بالإنجليزية بصيغة FirstName LastName مثال: Nasser NasFar');
       return;
@@ -307,6 +349,7 @@ export function SupremeAdminPanel({
         ministry_id: '',
         password: '',
         is_preassigned: true,
+        syncMode: 'by_rank',
       });
       setNotice('تمت إضافة الموظف إلى السجل الحكومي بنجاح.');
       await loadAdminData();
@@ -321,11 +364,11 @@ export function SupremeAdminPanel({
     setNotice('');
     try {
       await apiRequest(`/api/supreme/users/${u.id}`, { method: 'DELETE' });
-      setNotice(`تم حذف الموظف ${u.full_name} من السجل نهائياً.`);
+      setNotice(`تم فصل الموظف ${u.full_name} وأرشفته وتحويل ملفه إلى قاعدة المواطنين بنجاح.`);
       await loadAdminData();
       onRefreshPublic();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر حذف الموظف.');
+      setError(err instanceof Error ? err.message : 'تعذر فصل الموظف.');
     }
   };
 
@@ -459,6 +502,7 @@ export function SupremeAdminPanel({
         leader_title: 'وزير',
         leader_name: '',
         description: '',
+        icon_url: '',
         accepting_trainees: true,
       });
       setNotice('تم إنشاء الوزارة وبوابتها واختبار القبول تلقائياً.');
@@ -583,10 +627,11 @@ export function SupremeAdminPanel({
           [
             ['users', `الموظفون والصلاحيات (${users.length})`],
             ['tables', 'كل الجداول / Excel & CSV'],
+            ['daily_archive', `التحديث اليومي والأرشيف (${pendingUpdates.length})`],
             ['ranks', 'الرتب (1–30)'],
             ['entities', `الوزارات والمحتوى (${ministries.length})`],
             ['decrees', `المراسيم والقرارات (${decrees.length})`],
-            ['laws', `القوانين PDF (${laws.length})`],
+            ['laws', `القوانين ومراجعتها (${laws.length})`],
             ['petitions', 'الجمعيات والتظلمات'],
             ['audit', `سجل الأنشطة (${auditLogs.length})`],
             ['settings', 'الإعدادات'],
@@ -663,9 +708,16 @@ export function SupremeAdminPanel({
               </select>
               <select
                 value={newUserForm.rank_level}
-                onChange={(e) =>
-                  setNewUserForm({ ...newUserForm, rank_level: Number(e.target.value) })
-                }
+                onChange={(e) => {
+                  const nextRank = Number(e.target.value);
+                  setNewUserForm({
+                    ...newUserForm,
+                    rank_level: nextRank,
+                    title: resolveRankName(nextRank, ranks),
+                    role: deriveClientRoleFromRank(nextRank, newUserForm.role),
+                    syncMode: 'by_rank',
+                  });
+                }}
                 className="rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
               >
                 {ranks.map((r) => (
@@ -679,20 +731,48 @@ export function SupremeAdminPanel({
                 onChange={(e) => setNewUserForm({ ...newUserForm, ministry_id: e.target.value })}
                 className="rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
               >
-                <option value="">اختر الوزارة...</option>
+                <option value="">غير محدد (للتوزيع)</option>
                 {ministries.map((m) => (
                   <option key={m.id} value={m.id}>
                     {m.name}
                   </option>
                 ))}
               </select>
-              <input
-                type="text"
-                placeholder="المنصب الوظيفي"
-                value={newUserForm.title}
-                onChange={(e) => setNewUserForm({ ...newUserForm, title: e.target.value })}
-                className="rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
-              />
+              <>
+                <input
+                  type="text"
+                  list="supreme-new-user-titles"
+                  placeholder="المنصب الوظيفي (مرتبط بالرتبة)"
+                  value={newUserForm.title}
+                  onChange={(e) => {
+                    const nextTitle = e.target.value;
+                    const trimmed = nextTitle.trim();
+                    const matched = ranks.find((r) => r.rank_name.trim() === trimmed);
+                    const matchedRank = matched
+                      ? matched.rank_number
+                      : trimmed === 'وزير الدولة'
+                      ? 26
+                      : newUserForm.rank_level;
+                    const didMatch = Boolean(matched) || trimmed === 'وزير الدولة';
+                    setNewUserForm({
+                      ...newUserForm,
+                      title: nextTitle,
+                      rank_level: matchedRank,
+                      role: didMatch
+                        ? deriveClientRoleFromRank(matchedRank, newUserForm.role)
+                        : newUserForm.role,
+                      syncMode: didMatch ? 'by_title' : newUserForm.syncMode,
+                    });
+                  }}
+                  className="rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                />
+                <datalist id="supreme-new-user-titles">
+                  {ranks.map((r) => (
+                    <option key={r.rank_number} value={r.rank_name} />
+                  ))}
+                  <option value="وزير الدولة" />
+                </datalist>
+              </>
             </div>
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-4">
@@ -914,6 +994,160 @@ export function SupremeAdminPanel({
         </div>
       )}
 
+      {/* TAB 2B: 3-TABLE ARCHIVE & MIDNIGHT DAILY UPDATES */}
+      {tab === 'daily_archive' && (
+        <div className="space-y-6 text-xs">
+          <div className="rounded-xl border border-[#D4AF37]/40 bg-[#120D1A] p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#2D1F45]">
+              <div>
+                <h3 className="font-display text-base font-bold text-[#E2C26D]">
+                  القاعدة الثلاثية والتحديث التلقائي الساعة 12 منتصف الليل
+                </h3>
+                <p className="text-neutral-400">
+                  الموظفون ({users.length}) · المواطنون ({citizens.length}) · أرشيف الموظفين ({employeeArchive.length}) · التحديثات المجدولة ({pendingUpdates.length})
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={applyingMidnight}
+                onClick={async () => {
+                  setApplyingMidnight(true);
+                  setError('');
+                  setNotice('');
+                  try {
+                    const res = await apiRequest<{ appliedCount?: number }>(
+                      '/api/admin/daily-updates/apply-midnight',
+                      { method: 'POST' },
+                    );
+                    setNotice(`تم تطبيق ${res.appliedCount ?? 0} تحديث يومي وتحديث القواعد الثلاثية.`);
+                    await loadAdminData();
+                    onRefreshPublic();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : 'تعذر تطبيق التحديثات.');
+                  } finally {
+                    setApplyingMidnight(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#7C3AED] text-white border border-[#D4AF37]/45 font-bold cursor-pointer disabled:opacity-60"
+              >
+                <Clock className="h-3.5 w-3.5" />
+                <span>{applyingMidnight ? 'جاري التطبيق...' : 'تطبيق التحديثات الآن (محاكاة منتصف الليل)'}</span>
+              </button>
+            </div>
+
+            {pendingUpdates.length === 0 ? (
+              <p className="text-neutral-400">لا توجد تحديثات مجدولة بانتظار التطبيق.</p>
+            ) : (
+              <div className="space-y-2">
+                {pendingUpdates.map((u) => (
+                  <div key={u.id} className="rounded-lg border border-[#2D1F45] bg-[#060508] p-3 flex flex-wrap justify-between gap-2">
+                    <span>
+                      <strong dir="ltr">{u.target_full_name}</strong> (<span className="font-mono text-[#D4AF37]">{u.target_game_id}</span>) · {u.ministry_name} · {u.action_type}
+                    </span>
+                    <span className="text-neutral-400">{u.submitted_by_name}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-5 space-y-3">
+              <h3 className="font-display text-base font-bold text-neutral-50">
+                قاعدة المواطنين ({citizens.length})
+              </h3>
+              <div className="overflow-x-auto max-h-72 rounded border border-[#2D1F45] bg-[#060508]">
+                <table className="w-full text-right">
+                  <thead>
+                    <tr className="border-b border-[#2D1F45] text-neutral-400">
+                      <th className="py-2 px-3">ID</th>
+                      <th className="py-2 px-3">الاسم</th>
+                      <th className="py-2 px-3">الانتماء</th>
+                      <th className="py-2 px-3">المنظمة</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#2D1F45]/60">
+                    {citizens.slice(0, 100).map((c) => (
+                      <tr key={c.id}>
+                        <td className="py-2 px-3 font-mono text-[#D4AF37]">{c.game_id}</td>
+                        <td className="py-2 px-3 text-neutral-100" dir="ltr">{c.full_name}</td>
+                        <td className="py-2 px-3 text-neutral-300">{c.affiliation_type}</td>
+                        <td className="py-2 px-3 text-neutral-400">{c.organization_name}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-5 space-y-3">
+              <h3 className="font-display text-base font-bold text-neutral-50">
+                أرشيف الموظفين ({employeeArchive.length})
+              </h3>
+              <div className="overflow-x-auto max-h-72 rounded border border-[#2D1F45] bg-[#060508]">
+                <table className="w-full text-right">
+                  <thead>
+                    <tr className="border-b border-[#2D1F45] text-neutral-400">
+                      <th className="py-2 px-3">ID</th>
+                      <th className="py-2 px-3">الاسم</th>
+                      <th className="py-2 px-3">النوع</th>
+                      <th className="py-2 px-3">الوزارة</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#2D1F45]/60">
+                    {employeeArchive.slice(0, 100).map((a) => (
+                      <tr key={a.id}>
+                        <td className="py-2 px-3 font-mono text-[#D4AF37]">{a.game_id}</td>
+                        <td className="py-2 px-3 text-neutral-100" dir="ltr">{a.full_name}</td>
+                        <td className="py-2 px-3 text-amber-300">{a.action_type}</td>
+                        <td className="py-2 px-3 text-neutral-400">{a.ministry_name || '—'}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-5 space-y-3">
+            <h3 className="font-display text-base font-bold text-neutral-50">
+              طلبات الوثائق المدنية ({citizenDocs.length})
+            </h3>
+            {citizenDocs.length === 0 ? (
+              <p className="text-neutral-400">لا توجد طلبات وثائق مسجلة.</p>
+            ) : (
+              <div className="space-y-2">
+                {citizenDocs.map((doc) => (
+                  <div key={doc.id} className="rounded-lg border border-[#2D1F45] bg-[#060508] p-3 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <span className="font-mono text-[#D4AF37]">{doc.tracking_code}</span> ·{' '}
+                      <span className="font-bold text-neutral-100">{doc.document_type}</span> ·{' '}
+                      <span dir="ltr">{doc.citizen_name} ({doc.citizen_game_id})</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="text-neutral-400">{doc.status}</span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await apiRequest(`/api/portal/citizen-documents/${doc.id}`, {
+                            method: 'PATCH',
+                            body: JSON.stringify({ status: 'issued', official_note: 'تم الإصدار والاعتماد' }),
+                          });
+                          await loadAdminData();
+                        }}
+                        className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"
+                      >
+                        اعتماد وإصدار
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* TAB 3: RANKS 1-30 CENTRAL EDITOR */}
       {tab === 'ranks' && (
         <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6 space-y-4">
@@ -1021,6 +1255,14 @@ export function SupremeAdminPanel({
                   className="rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
                 />
               </div>
+              <input
+                type="text"
+                dir="ltr"
+                placeholder="رابط أيقونة الوزارة (اختياري https://...)"
+                value={newMinForm.icon_url}
+                onChange={(e) => setNewMinForm({ ...newMinForm, icon_url: e.target.value })}
+                className="w-full rounded border border-[#2D1F45] bg-[#060508] px-3 py-2 font-mono text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+              />
               <textarea
                 rows={2}
                 required
@@ -1390,6 +1632,88 @@ export function SupremeAdminPanel({
             </button>
           </form>
 
+          {/* Administration Review Queue (Laws approved by King awaiting Admin sign-off) */}
+          {laws.filter((l) => l.review_stage === 'بانتظار مراجعة الإدارة').length > 0 && (
+            <div className="rounded-xl border border-[#D4AF37]/45 bg-[#120D1A] p-6 space-y-4 text-xs">
+              <h3 className="font-display text-base font-bold text-[#E2C26D]">
+                مراجعة الإدارة للقوانين المعتمدة من الملك ({laws.filter((l) => l.review_stage === 'بانتظار مراجعة الإدارة').length})
+              </h3>
+              <div className="space-y-3">
+                {laws
+                  .filter((l) => l.review_stage === 'بانتظار مراجعة الإدارة')
+                  .map((law) => (
+                    <div key={law.id} className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-bold text-neutral-100">
+                          <span className="font-mono text-[#D4AF37]">{law.code_number}</span> · {law.title}
+                        </p>
+                        <span className="text-amber-300">{law.review_stage}</span>
+                      </div>
+                      <p className="text-neutral-300">{law.summary}</p>
+                      <p className="text-neutral-400 whitespace-pre-line">{law.content}</p>
+                      <div className="flex flex-col sm:flex-row gap-2 pt-2 border-t border-[#2D1F45]/60">
+                        <input
+                          type="text"
+                          value={lawReviewNotes[law.id] || ''}
+                          onChange={(e) => setLawReviewNotes({ ...lawReviewNotes, [law.id]: e.target.value })}
+                          placeholder="ملاحظة الإدارة أو سبب الإرجاع للوزير..."
+                          className="flex-1 rounded border border-[#2D1F45] bg-[#120D1A] px-3 py-1.5 text-neutral-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setError('');
+                            try {
+                              await apiRequest(`/api/supreme/laws/${law.id}/decision`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({
+                                  decision: 'approve',
+                                  note: (lawReviewNotes[law.id] || '').trim(),
+                                }),
+                              });
+                              setNotice('تم نشر القانون نهائياً في الجريدة الرسمية.');
+                              await loadAdminData();
+                              onRefreshPublic();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'تعذر اعتماد القانون.');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          <span>موافقة ونشر نهائي</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            setError('');
+                            try {
+                              await apiRequest(`/api/supreme/laws/${law.id}/decision`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({
+                                  decision: 'reject',
+                                  note: (lawReviewNotes[law.id] || '').trim(),
+                                }),
+                              });
+                              setNotice('تم إرجاع مشروع القانون إلى الوزير مع السبب.');
+                              await loadAdminData();
+                              onRefreshPublic();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : 'يرجى إدخال سبب الإرجاع.');
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-red-500/40 bg-red-950/40 text-red-200 font-semibold cursor-pointer"
+                        >
+                          <XCircle className="h-3.5 w-3.5" />
+                          <span>إرجاع للوزير</span>
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+              </div>
+            </div>
+          )}
+
           <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6 space-y-3">
             <h3 className="font-display text-base font-bold text-neutral-50">
               القوانين المسجلة ({laws.length})
@@ -1704,6 +2028,7 @@ function MinistryEditorRow({
   const [leaderTitle, setLeaderTitle] = useState(ministry.leader_title);
   const [leaderName, setLeaderName] = useState(ministry.leader_name || '');
   const [description, setDescription] = useState(ministry.description);
+  const [iconUrl, setIconUrl] = useState(ministry.icon_url || '');
   const [accepting, setAccepting] = useState(ministry.accepting_trainees === 1);
 
   return (
@@ -1745,7 +2070,16 @@ function MinistryEditorRow({
           type="text"
           value={description}
           onChange={(e) => setDescription(e.target.value)}
-          className="flex-1 rounded border border-[#2D1F45] bg-[#120D1A] px-2.5 py-1.5 text-neutral-200 focus:border-[#7C3AED] focus:outline-none"
+          placeholder="الوصف"
+          className="flex-1 min-w-[200px] rounded border border-[#2D1F45] bg-[#120D1A] px-2.5 py-1.5 text-neutral-200 focus:border-[#7C3AED] focus:outline-none"
+        />
+        <input
+          type="text"
+          dir="ltr"
+          value={iconUrl}
+          onChange={(e) => setIconUrl(e.target.value)}
+          placeholder="رابط الأيقونة (https://...)"
+          className="w-48 rounded border border-[#2D1F45] bg-[#120D1A] px-2.5 py-1.5 font-mono text-neutral-200 focus:border-[#7C3AED] focus:outline-none"
         />
         <button
           type="button"
@@ -1755,6 +2089,7 @@ function MinistryEditorRow({
               leader_title: leaderTitle,
               leader_name: leaderName.trim(),
               description,
+              icon_url: iconUrl.trim(),
               accepting_trainees: accepting,
             })
           }
@@ -1804,6 +2139,25 @@ function UserEditorRow({
   const [badge, setBadge] = useState(user.badge_tier || 'مبتدئ');
   const [isPreassigned, setIsPreassigned] = useState(user.is_preassigned === 1);
   const [ministryVerified, setMinistryVerified] = useState(user.ministry_verified || 'unassigned');
+  const [syncMode, setSyncMode] = useState<'by_rank' | 'by_title'>('by_rank');
+
+  useEffect(() => {
+    setFullName(user.full_name);
+    setRole(user.role);
+    setTitle(user.title);
+    setMinistryId(user.ministry_id ? String(user.ministry_id) : '');
+    setRank(user.rank_level);
+    setStatus(user.status);
+    setNotes(user.admin_notes || '');
+    setIsHonored(user.is_honored === 1);
+    setCitation(user.honor_citation || '');
+    setIsBlacklisted(user.is_blacklisted === 1);
+    setHours(user.service_hours || 0);
+    setBadge(user.badge_tier || 'مبتدئ');
+    setIsPreassigned(user.is_preassigned === 1);
+    setMinistryVerified(user.ministry_verified || 'unassigned');
+    setSyncMode('by_rank');
+  }, [user]);
 
   const isLocked = Boolean(user.locked_until && new Date(user.locked_until).getTime() > Date.now());
 
@@ -1813,6 +2167,7 @@ function UserEditorRow({
     title,
     ministry_id: ministryId ? Number(ministryId) : null,
     rank_level: rank,
+    syncMode,
     status,
     admin_notes: notes,
     is_honored: isHonored,
@@ -1917,7 +2272,13 @@ function UserEditorRow({
           <label className="block text-[11px] text-neutral-400 mb-1">الرتبة (1–30)</label>
           <select
             value={rank}
-            onChange={(e) => setRank(Number(e.target.value))}
+            onChange={(e) => {
+              const nextRank = Number(e.target.value);
+              setRank(nextRank);
+              setTitle(resolveRankName(nextRank, ranks));
+              setRole((prev) => deriveClientRoleFromRank(nextRank, prev));
+              setSyncMode('by_rank');
+            }}
             className="w-full rounded border border-[#2D1F45] bg-[#060508] px-2.5 py-1.5 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
           >
             {ranks.map((r) => (
@@ -1929,13 +2290,34 @@ function UserEditorRow({
         </div>
 
         <div>
-          <label className="block text-[11px] text-neutral-400 mb-1">المنصب (Title)</label>
+          <label className="block text-[11px] text-neutral-400 mb-1">المنصب (ترابط ثنائي بالرتبة)</label>
           <input
             type="text"
+            list={`user-rank-titles-${user.id}`}
             value={title}
-            onChange={(e) => setTitle(e.target.value)}
+            onChange={(e) => {
+              const nextTitle = e.target.value;
+              setTitle(nextTitle);
+              const trimmed = nextTitle.trim();
+              const matched = ranks.find((r) => r.rank_name.trim() === trimmed);
+              if (matched) {
+                setRank(matched.rank_number);
+                setRole((prev) => deriveClientRoleFromRank(matched.rank_number, prev));
+                setSyncMode('by_title');
+              } else if (trimmed === 'وزير الدولة') {
+                setRank(26);
+                setRole((prev) => deriveClientRoleFromRank(26, prev));
+                setSyncMode('by_title');
+              }
+            }}
             className="w-full rounded border border-[#2D1F45] bg-[#060508] px-2.5 py-1.5 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
           />
+          <datalist id={`user-rank-titles-${user.id}`}>
+            {ranks.map((r) => (
+              <option key={r.rank_number} value={r.rank_name} />
+            ))}
+            <option value="وزير الدولة" />
+          </datalist>
         </div>
 
         <div>
@@ -1945,7 +2327,7 @@ function UserEditorRow({
             onChange={(e) => setMinistryId(e.target.value)}
             className="w-full rounded border border-[#2D1F45] bg-[#060508] px-2.5 py-1.5 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
           >
-            <option value="">بدون جهة</option>
+            <option value="">غير محدد (للتوزيع)</option>
             {ministries.map((m) => (
               <option key={m.id} value={m.id}>
                 {m.name}
@@ -1962,9 +2344,10 @@ function UserEditorRow({
             className="w-full rounded border border-[#2D1F45] bg-[#060508] px-2.5 py-1.5 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
           >
             <option value="active">نشيط</option>
+            <option value="inactive">غير نشيط</option>
             <option value="suspended">موقوف</option>
+            <option value="dismissed">مفصول / مقال</option>
             <option value="resigned">مستقيل / مغادر</option>
-            <option value="dismissed">مقال / فصل نهائي</option>
           </select>
         </div>
       </div>

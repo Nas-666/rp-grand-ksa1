@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import {
   ArrowLeft,
   Award,
@@ -6,34 +6,51 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Copy,
   Crown,
   FileDown,
   FileText,
+  HeartPulse,
+  HelpCircle,
+  Landmark,
   Megaphone,
   MessageSquare,
   Pin,
+  Radio,
   Scale,
   Search,
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Siren,
+  TrendingUp,
+  Users,
+  Vote,
   X,
 } from 'lucide-react';
 import { apiRequest } from '../api.ts';
 import {
   type AdminAnnouncement,
+  APPROVED_CENSUS_ORGANIZATIONS,
   type Association,
   type AuthUser,
+  type CitizenDocumentRequest,
   type CustomRequestType,
   type Decree,
+  type FamilyParty,
   type GovRank,
   type HonorMember,
   type Law,
+  type MarketProduct,
   type Ministry,
   OFFICIAL_LAW_CATEGORIES,
   type Suggestion,
   formatDateAr,
+  isEnglishFullName,
+  isValidNumericGameId,
   resolveRankName,
 } from '../types.ts';
 import { ExportMenu } from './ExportMenu.tsx';
@@ -57,13 +74,14 @@ interface PublicPortalProps {
   authUser: AuthUser | null;
   portalBannerTitle?: string;
   heroBuildingImage?: string;
+  initialCensusCount?: number;
   onOpenAuth: () => void;
 }
 
 const ASSOCIATION_STATUS_LABELS: Record<Association['status'], string> = {
   pending_pm: 'بانتظار مراجعة رئيس الحكومة (المرحلة 1)',
   pending: 'قيد المراجعة الأولية',
-  legal_review: 'في المراجعة القانونية لدى وسيط المملكة (المرحلة 2)',
+  legal_review: 'في المراجعة القانونية لدى مؤسسة وسيط المملكة والحكامة الإدارية (المرحلة 2)',
   temp_receipt: 'تم إصدار الوصل المؤقت',
   final_receipt: 'تم إصدار الوصل النهائي (جمعية معتمدة)',
   rejected: 'مرفوض لعدم استيفاء الضوابط',
@@ -81,6 +99,100 @@ const CATEGORY_LABELS: Record<Ministry['category'], string> = {
   independent: 'مؤسسة مستقلة',
   service: 'وزارة خدمية',
 };
+
+export interface GovOrgDisplay {
+  id: string;
+  name: string;
+  leaderTitle: string;
+  leaderName: string;
+  deputyTitle: string;
+  deputyName: string;
+  category: string;
+  iconType: 'cabinet' | 'army' | 'fbi' | 'police' | 'health' | 'press';
+  hasLeader: boolean;
+}
+
+export function getKingTermCountdown() {
+  const endDate = new Date('2026-12-27T00:00:00');
+  const now = new Date();
+  const diffMs = endDate.getTime() - now.getTime();
+  const remainingDays = Math.max(0, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+  return {
+    start: '27/11/2026',
+    durationDays: 30,
+    end: '27/12/2026',
+    remainingDays,
+  };
+}
+
+export const GOV_ORGANIZATIONS_LIST: GovOrgDisplay[] = [
+  {
+    id: 'gov-cabinet',
+    name: 'الحكومة - السلطة التشريعية',
+    leaderTitle: 'رئيس الحكومة',
+    leaderName: 'MarcoVito AQ',
+    deputyTitle: 'نائب رئيس الحكومة',
+    deputyName: 'Logia Moon',
+    category: 'السلطة التشريعية',
+    iconType: 'cabinet',
+    hasLeader: true,
+  },
+  {
+    id: 'royal-army',
+    name: 'القوات المسلحة الملكية - الجيش',
+    leaderTitle: 'القائد',
+    leaderName: 'لا يوجد قائد بعد',
+    deputyTitle: 'النائب',
+    deputyName: 'لا يوجد نائب بعد',
+    category: 'القيادة العسكرية والأمنية',
+    iconType: 'army',
+    hasLeader: false,
+  },
+  {
+    id: 'fbi',
+    name: 'مكتب التحقيقات الفيدرالي - FBI',
+    leaderTitle: 'القائد',
+    leaderName: 'لا يوجد قائد بعد',
+    deputyTitle: 'النائب',
+    deputyName: 'لا يوجد نائب بعد',
+    category: 'المباحث الفيدرالية',
+    iconType: 'fbi',
+    hasLeader: false,
+  },
+  {
+    id: 'police',
+    name: 'الشرطة',
+    leaderTitle: 'القائد',
+    leaderName: 'لا يوجد قائد بعد',
+    deputyTitle: 'النائب',
+    deputyName: 'لا يوجد نائب بعد',
+    category: 'الأمن العام والشرطة',
+    iconType: 'police',
+    hasLeader: false,
+  },
+  {
+    id: 'health',
+    name: 'الصحة - المستشفى المركزي',
+    leaderTitle: 'القائد',
+    leaderName: 'لا يوجد قائد بعد',
+    deputyTitle: 'النائب',
+    deputyName: 'لا يوجد نائب بعد',
+    category: 'الخدمات الصحية والطبية',
+    iconType: 'health',
+    hasLeader: false,
+  },
+  {
+    id: 'press',
+    name: 'منظمة الإعلام - الصحافة',
+    leaderTitle: 'القائد',
+    leaderName: 'لا يوجد قائد بعد',
+    deputyTitle: 'النائب',
+    deputyName: 'لا يوجد نائب بعد',
+    category: 'التواصل والإعلام الرسمي',
+    iconType: 'press',
+    hasLeader: false,
+  },
+];
 
 interface VerifyDocResult {
   found: boolean;
@@ -105,6 +217,7 @@ export function PublicPortal({
   authUser,
   portalBannerTitle,
   heroBuildingImage,
+  initialCensusCount = 0,
   onOpenAuth,
 }: PublicPortalProps) {
   // Decrees state
@@ -138,25 +251,237 @@ export function PublicPortal({
   const [assocTrackError, setAssocTrackError] = useState('');
   const [assocTrackLoading, setAssocTrackLoading] = useState(false);
 
-  // Ministries filter
+  // Ministries filter & Gov Directory toggle inside الحكومة card
   const [ministryFilter, setMinistryFilter] = useState<'all' | Ministry['category']>('all');
+  const [showGovDirectory, setShowGovDirectory] = useState(false);
 
   // Suggestions & Grievances state
   const [sugTab, setSugTab] = useState<'submit' | 'track'>('submit');
   const [sugForm, setSugForm] = useState({
-    type: 'grievance' as 'suggestion' | 'grievance' | 'complaint',
-    topic: 'إداري عام',
+    type: 'complaint' as 'suggestion' | 'grievance' | 'complaint',
+    topic: 'أمني',
     citizen_name: '',
     citizen_game_id: '',
     is_anonymous: false,
     pseudonym: '',
-    target_entity: 'مؤسسة وسيط المملكة',
+    target_entity: 'الشرطة - جهاز الأمن والتحقيق',
+    police_forward_target: 'بانتظار قرار وتدقيق جهاز الشرطة',
     subject: '',
     details: '',
   });
   const [sugSubmitting, setSugSubmitting] = useState(false);
   const [sugError, setSugError] = useState('');
   const [createdSuggestion, setCreatedSuggestion] = useState<Suggestion | null>(null);
+
+  // Citizen Space Tab & Real DB-backed Census / Laws / Docs / Prices state
+  const [citizenTab, setCitizenTab] = useState<'census' | 'laws' | 'docs' | 'prices' | 'vote'>('census');
+  const [liveCensusCount, setLiveCensusCount] = useState<number>(initialCensusCount);
+  const [censusSubmitting, setCensusSubmitting] = useState(false);
+  const [censusError, setCensusError] = useState('');
+  const [censusSubmitted, setCensusSubmitted] = useState(false);
+  const [censusForm, setCensusForm] = useState({
+    fullName: '',
+    gameId: '',
+    age: '22',
+    isOrgMember: 'لا' as 'نعم' | 'لا',
+    affiliationType: 'مدني مستقل' as 'حكومي' | 'إجرامي' | 'مدني مستقل',
+    organizationName: 'بدون منظمة / مستقل',
+    occupation: '',
+  });
+  const [citizenLawSearch, setCitizenLawSearch] = useState('');
+  const [docForm, setDocForm] = useState({
+    citizen_name: '',
+    citizen_game_id: '',
+    document_type: 'بطاقة هوية وطنية',
+    details: '',
+  });
+  const [docSubmitting, setDocSubmitting] = useState(false);
+  const [docError, setDocError] = useState('');
+  const [createdDocReq, setCreatedDocReq] = useState<CitizenDocumentRequest | null>(null);
+  const [docTrackCode, setDocTrackCode] = useState('');
+  const [docTrackResult, setDocTrackResult] = useState<CitizenDocumentRequest | null>(null);
+  const [docTrackError, setDocTrackError] = useState('');
+  const [docTrackLoading, setDocTrackLoading] = useState(false);
+
+  const [marketProducts, setMarketProducts] = useState<MarketProduct[]>([]);
+  const [priceDate, setPriceDate] = useState<string>('');
+  const [marketLoading, setMarketLoading] = useState(true);
+  const [midnightTick, setMidnightTick] = useState(0);
+  const kingCountdown = getKingTermCountdown();
+  void midnightTick;
+
+  useEffect(() => {
+    setLiveCensusCount(initialCensusCount);
+  }, [initialCensusCount]);
+
+  useEffect(() => {
+    const scheduleNextMidnight = () => {
+      const now = new Date();
+      const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 2);
+      const delay = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      return window.setTimeout(() => {
+        setMidnightTick((t) => t + 1);
+      }, delay);
+    };
+    const timer = scheduleNextMidnight();
+    return () => window.clearTimeout(timer);
+  }, [midnightTick]);
+
+  const [familyParties, setFamilyParties] = useState<FamilyParty[]>([]);
+  const [partySubTab, setPartySubTab] = useState<'list' | 'apply' | 'track'>('list');
+  const [partyForm, setPartyForm] = useState({
+    is_family_head: false,
+    family_name: '',
+    party_name: '',
+    leader_name: '',
+    leader_game_id: '',
+    member_count: 5,
+    program: '',
+    logo_url: '',
+  });
+  const [partySubmitting, setPartySubmitting] = useState(false);
+  const [partyError, setPartyError] = useState('');
+  const [partyNotice, setPartyNotice] = useState('');
+  const [createdParty, setCreatedParty] = useState<FamilyParty | null>(null);
+
+  const [partyTrackCode, setPartyTrackCode] = useState('');
+  const [partyTrackResult, setPartyTrackResult] = useState<FamilyParty | null>(null);
+  const [partyTrackError, setPartyTrackError] = useState('');
+  const [partyTrackLoading, setPartyTrackLoading] = useState(false);
+
+  const [editPartyForm, setEditPartyForm] = useState({
+    is_family_head: true,
+    family_name: '',
+    party_name: '',
+    leader_name: '',
+    leader_game_id: '',
+    member_count: 5,
+    program: '',
+    logo_url: '',
+  });
+  const [partyEditing, setPartyEditing] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      apiRequest<{ count: number }>('/api/public/census').catch(() => null),
+      apiRequest<{ products: MarketProduct[]; priceDate?: string }>('/api/public/market').catch(() => null),
+      apiRequest<{ parties: FamilyParty[] }>('/api/public/family-parties').catch(() => null),
+    ]).then(([cRes, mRes, pRes]) => {
+      if (!active) return;
+      if (cRes && typeof cRes.count === 'number') {
+        setLiveCensusCount(cRes.count);
+      }
+      if (mRes && Array.isArray(mRes.products)) {
+        setMarketProducts(mRes.products);
+        setPriceDate(mRes.priceDate || '');
+      }
+      if (pRes && Array.isArray(pRes.parties)) {
+        setFamilyParties(pRes.parties);
+      }
+      setMarketLoading(false);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handlePartySubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    setPartyError('');
+    setPartyNotice('');
+    if (!partyForm.is_family_head) {
+      setPartyError('تأسيس حزب باسم العائلة محصور برئيس / قائد / صاحب العائلة فقط.');
+      return;
+    }
+    if (!isEnglishFullName(partyForm.leader_name)) {
+      setPartyError('يجب كتابة اسم رئيس العائلة بالإنجليزية فقط (مثل: MarcoVito AQ).');
+      return;
+    }
+    if (!isValidNumericGameId(partyForm.leader_game_id)) {
+      setPartyError('رقم الهوية (Game ID) يجب أن يكون رقماً صحيحاً فقط.');
+      return;
+    }
+    if (partyForm.member_count < 5) {
+      setPartyError('الحد الأدنى لعدد أعضاء العائلة لتأسيس حزب هو 5 أعضاء.');
+      return;
+    }
+    setPartySubmitting(true);
+    try {
+      const res = await apiRequest<{ party: FamilyParty }>('/api/public/family-parties', {
+        method: 'POST',
+        body: JSON.stringify(partyForm),
+      });
+      setCreatedParty(res.party);
+      setPartyForm({
+        is_family_head: false,
+        family_name: '',
+        party_name: '',
+        leader_name: '',
+        leader_game_id: '',
+        member_count: 5,
+        program: '',
+        logo_url: '',
+      });
+      const refetch = await apiRequest<{ parties: FamilyParty[] }>('/api/public/family-parties').catch(() => null);
+      if (refetch && Array.isArray(refetch.parties)) setFamilyParties(refetch.parties);
+    } catch (err) {
+      setPartyError(err instanceof Error ? err.message : 'تعذر إرسال طلب تأسيس الحزب.');
+    } finally {
+      setPartySubmitting(false);
+    }
+  };
+
+  const handleTrackParty = async () => {
+    const code = partyTrackCode.trim();
+    if (!code) return;
+    setPartyTrackError('');
+    setPartyTrackLoading(true);
+    try {
+      const res = await apiRequest<{ party: FamilyParty }>(
+        `/api/public/family-parties/track?code=${encodeURIComponent(code)}`
+      );
+      setPartyTrackResult(res.party);
+      if (res.party) {
+        setEditPartyForm({
+          is_family_head: Boolean(res.party.is_family_head ?? 1),
+          family_name: res.party.family_name,
+          party_name: res.party.party_name,
+          leader_name: res.party.leader_name,
+          leader_game_id: res.party.leader_game_id || '',
+          member_count: res.party.member_count,
+          program: res.party.program,
+          logo_url: res.party.logo_url || '',
+        });
+      }
+    } catch (err) {
+      setPartyTrackResult(null);
+      setPartyTrackError(err instanceof Error ? err.message : 'لم يتم العثور على طلب الحزب.');
+    } finally {
+      setPartyTrackLoading(false);
+    }
+  };
+
+  const handleUpdateParty = async (id: number) => {
+    setPartyTrackError('');
+    setPartyEditing(true);
+    try {
+      const res = await apiRequest<{ party: FamilyParty }>(`/api/public/family-parties/${id}`, {
+        method: 'PUT',
+        body: JSON.stringify({
+          ...editPartyForm,
+          tracking_code: partyTrackResult?.tracking_code,
+          leader_game_id: editPartyForm.leader_game_id,
+        }),
+      });
+      setPartyTrackResult(res.party);
+      setPartyNotice('تم تعديل طلب الحزب وإعادة إرساله لمراجعة الملك بنجاح.');
+    } catch (err) {
+      setPartyTrackError(err instanceof Error ? err.message : 'تعذر تعديل الطلب.');
+    } finally {
+      setPartyEditing(false);
+    }
+  };
 
   const [sugTrackCode, setSugTrackCode] = useState('');
   const [sugTrackResult, setSugTrackResult] = useState<Suggestion | null>(null);
@@ -275,13 +600,14 @@ export function PublicPortal({
       });
       setCreatedSuggestion(res.suggestion);
       setSugForm({
-        type: 'grievance',
-        topic: 'إداري عام',
+        type: 'complaint',
+        topic: 'أمني',
         citizen_name: '',
         citizen_game_id: '',
         is_anonymous: false,
         pseudonym: '',
-        target_entity: 'مؤسسة وسيط المملكة',
+        target_entity: 'الشرطة - جهاز الأمن والتحقيق',
+        police_forward_target: 'بانتظار قرار وتدقيق جهاز الشرطة',
         subject: '',
         details: '',
       });
@@ -388,7 +714,7 @@ export function PublicPortal({
                   <div className="flex items-center gap-3">
                     <img
                       src={GOV_EMBLEM_SRC}
-                      alt="الشعار الرسمي لمنظمة الحكومة RP GRAND KSA1"
+                      alt="RP GRAND KSA1"
                       className="h-14 w-14 object-contain bg-transparent shrink-0"
                     />
                     <div>
@@ -404,28 +730,88 @@ export function PublicPortal({
                       <Scale className="h-6 w-6" />
                     </div>
                     <div>
-                      <p className="text-xs font-semibold text-neutral-100">مؤسسة وسيط المملكة</p>
+                      <p className="text-xs font-semibold text-neutral-100">مؤسسة وسيط المملكة والحكامة الإدارية</p>
                       <p className="text-xs text-neutral-400">الوساطة الإدارية وحماية الحقوق</p>
                     </div>
                   </div>
                 </div>
 
-                {/* Official Organization Leader Attribution */}
-                <div className="rounded-xl border border-[#6D28D9]/50 bg-[#120D1A] px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3">
-                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-[#6D28D9]/30 border border-[#D4AF37]/40 text-[#E2C26D] shrink-0">
-                      <Crown className="h-4 w-4" />
+                {/* Royal Diwan (King Moutaki TOPO + Term Countdown) & Advisor Diwan Display Cards */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 select-none">
+                  {/* Royal Diwan Card */}
+                  <div className="rounded-xl border border-[#6D28D9]/50 bg-[#120D1A] p-4 flex flex-col justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#6D28D9]/30 border border-[#D4AF37]/50 text-[#E2C26D] shrink-0">
+                        <Crown className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-bold text-[#D4AF37] bg-[#060508] px-2 py-0.5 rounded border border-[#2D1F45]">
+                            الديوان الملكي
+                          </span>
+                          <span className="text-[10px] font-bold text-emerald-300 bg-emerald-950/50 px-2 py-0.5 rounded border border-emerald-500/30">
+                            الولاية الثانية
+                          </span>
+                        </div>
+                        <p className="font-display text-sm font-extrabold text-neutral-50 mt-1 truncate">
+                          <span className="text-neutral-400 font-semibold">ملك الدولة: </span>
+                          <span>Moutaki TOPO</span>
+                        </p>
+                        <p className="text-[10px] text-[#E2C26D] mt-0.5">
+                          شعار الولاية: عهد الإنجاز وصناعة المستقبل
+                        </p>
+                      </div>
                     </div>
-                    <div>
-                      <p className="text-[11px] font-semibold text-[#D4AF37]">قائد منظمة الحكومة</p>
-                      <p className="font-display text-sm font-bold text-neutral-50">
-                        جلالة الملك Moutaki TOPO
+
+                    {/* King Term Countdown */}
+                    <div className="rounded-lg border border-[#2D1F45] bg-[#060508]/90 p-2.5 space-y-1 text-xs">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="inline-flex items-center gap-1 text-[#D4AF37]">
+                          <Clock className="h-3 w-3" />
+                          <span>الولاية الثانية (30 يوماً)</span>
+                        </span>
+                        <span className="font-mono text-emerald-400 font-bold">
+                          متبقي: {kingCountdown.remainingDays} يوم
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between text-[10px] font-mono text-neutral-400 border-t border-[#2D1F45]/60 pt-1">
+                        <span>البداية: 27/11/2026</span>
+                        <span>النهاية: 27/12/2026</span>
+                      </div>
+                      <p className="text-[9px] text-neutral-500 text-center">
+                        * يتحدث العداد تلقائياً عند الساعة 12 منتصف الليل
                       </p>
                     </div>
                   </div>
-                  <div className="text-left">
-                    <p className="text-[11px] text-neutral-400">المقام السيادي</p>
-                    <p className="text-xs font-bold text-[#E2C26D]">ملك الدولة — الديوان الملكي</p>
+
+                  {/* Advisor Diwan Card */}
+                  <div className="rounded-xl border border-[#6D28D9]/50 bg-[#120D1A] p-4 flex flex-col justify-between gap-3">
+                    <div className="flex items-center gap-3">
+                      <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-[#6D28D9]/30 border border-[#D4AF37]/50 text-[#E2C26D] shrink-0">
+                        <Scale className="h-5 w-5" />
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <span className="text-[10px] font-bold text-[#D4AF37] bg-[#060508] px-2 py-0.5 rounded border border-[#2D1F45]">
+                          ديوان مستشار الملك
+                        </span>
+                        <p className="text-xs text-neutral-300 font-semibold mt-1">المستشارون المعينون بالأمر السامي:</p>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-[#2D1F45] bg-[#060508]/90 p-2.5 space-y-1.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-neutral-400 shrink-0">مستشار الملك:</span>
+                        <strong className="text-neutral-100 font-bold text-left" dir="ltr">
+                          SaulGoodman FakhIR
+                        </strong>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-[#2D1F45]/60 pt-1.5">
+                        <span className="text-neutral-400 shrink-0">مستشار الملك:</span>
+                        <strong className="text-neutral-100 font-bold text-left" dir="ltr">
+                          Rifi Boss
+                        </strong>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -435,7 +821,7 @@ export function PublicPortal({
 
                 <p className="text-base leading-relaxed text-neutral-300 max-w-2xl">
                   المرجع السيادي الموحد للاطلاع على المراسيم والقرارات الحكومية، التحقق من الوثائق
-                  والقوانين المصادق عليها، متابعة السوق والأسعار الرسمية، تقديم طلبات الجمعيات
+                  والقوانين المصادق عليها، متابعة سوق التجار وأسعار اليوم الرسمية، تقديم طلبات الجمعيات
                   المدنية والتظلمات، والدخول الآمن للوزارات والهيئات الحكومية.
                 </p>
               </div>
@@ -446,20 +832,20 @@ export function PublicPortal({
                   onClick={onOpenAuth}
                   className="inline-flex items-center gap-2.5 px-6 py-3 text-sm font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/50 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <span>{authUser ? 'الدخول إلى لوحة التحكم' : 'الدخول إلى البوابة الحكومية'}</span>
+                  <span>{authUser ? 'الدخول إلى لوحة التحكم' : 'بوابة دخول الحكومة'}</span>
                   <ArrowLeft className="h-4 w-4 text-[#E2C26D]" />
                 </button>
                 <a
-                  href="#suggestions"
+                  href="#organizations"
                   className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium text-neutral-200 border border-[#2D1F45] hover:border-[#7C3AED] hover:text-[#E2C26D] rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
-                  تقديم تظلم أو مقترح
+                  منظمات وهيئات الدولة
                 </a>
                 <a
-                  href="#verify-doc"
+                  href="#citizen-space"
                   className="inline-flex items-center gap-2 px-5 py-3 text-sm font-medium text-[#E2C26D] border border-[#D4AF37]/40 hover:bg-[#6D28D9]/20 rounded-lg transition-colors whitespace-nowrap shrink-0"
                 >
-                  التحقق من وثيقة
+                  فضاء المواطن
                 </a>
               </div>
             </div>
@@ -483,7 +869,7 @@ export function PublicPortal({
                         : 'الواجهة الخلفية والعلوية'}
                     </p>
                     <p className="text-sm font-semibold text-neutral-100 mt-1">
-                      منظومة البوابات التسع الرسمية المعتمدة لحكومة RP GRAND KSA1
+                      منظومة البوابات الرسمية المعتمدة لحكومة RP GRAND KSA1 ({ministries.length} بوابات)
                     </p>
                   </div>
                 </div>
@@ -614,6 +1000,1139 @@ export function PublicPortal({
                 </div>
               )}
             </div>
+          </div>
+        </div>
+      </section>
+
+      {/* Section: Government Organizations */}
+      <section id="organizations" className="border-b border-[#2D1F45] bg-[#0A0710] py-14">
+        <div className="mx-auto max-w-[1280px] px-6 space-y-6">
+          <div>
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#D4AF37] mb-1.5">
+              <Shield className="h-4 w-4" />
+              <span>الهيكل التنظيمي للمنظمات الرسمية</span>
+            </div>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#E2C26D]">
+              منظمات وهيئات الدولة الرسمية
+            </h2>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+            {GOV_ORGANIZATIONS_LIST.map((org) => {
+              const isGov = org.id === 'gov-cabinet';
+              return (
+                <div
+                  key={org.id}
+                  onClick={isGov ? () => setShowGovDirectory((prev) => !prev) : onOpenAuth}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      if (isGov) setShowGovDirectory((prev) => !prev);
+                      else onOpenAuth();
+                    }
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={isGov ? showGovDirectory : undefined}
+                  className={`rounded-xl border bg-[#120D1A] p-5 flex flex-col justify-between gap-4 transition-colors cursor-pointer ${
+                    isGov
+                      ? 'border-[#D4AF37]/50 hover:border-[#E2C26D]'
+                      : 'border-[#6D28D9]/40 hover:border-[#D4AF37]'
+                  }`}
+                >
+                  <div className="space-y-3.5">
+                    <div className="flex items-center gap-3 pb-3 border-b border-[#2D1F45]">
+                      <div className="flex h-11 w-11 items-center justify-center rounded-lg bg-[#6D28D9]/30 border border-[#D4AF37]/40 text-[#E2C26D] shrink-0">
+                        {org.iconType === 'cabinet' && <Landmark className="h-5 w-5" />}
+                        {org.iconType === 'army' && <Shield className="h-5 w-5" />}
+                        {org.iconType === 'fbi' && <ShieldAlert className="h-5 w-5" />}
+                        {org.iconType === 'police' && <Siren className="h-5 w-5" />}
+                        {org.iconType === 'health' && <HeartPulse className="h-5 w-5" />}
+                        {org.iconType === 'press' && <Radio className="h-5 w-5" />}
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-[#D4AF37] font-semibold">{org.category}</span>
+                        <h3 className="font-display text-base font-bold text-neutral-100">{org.name}</h3>
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg border border-[#2D1F45] bg-[#060508]/80 p-3 space-y-2 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-neutral-400">{org.leaderTitle}:</span>
+                        <span
+                          className={
+                            org.leaderName.includes('لا يوجد')
+                              ? 'text-amber-400 font-medium'
+                              : 'font-bold text-neutral-100'
+                          }
+                        >
+                          {org.leaderName}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 border-t border-[#2D1F45]/60 pt-2">
+                        <span className="text-neutral-400">{org.deputyTitle}:</span>
+                        <span
+                          className={
+                            org.deputyName.includes('لا يوجد')
+                              ? 'text-neutral-500 font-medium'
+                              : 'font-bold text-neutral-100'
+                          }
+                        >
+                          {org.deputyName}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {isGov ? (
+                    <div className="pt-2.5 border-t border-[#2D1F45]/80 flex items-center justify-between text-xs text-[#E2C26D] font-semibold">
+                      <span>مؤسسات ووزارات الحكومة ({ministries.length})</span>
+                      {showGovDirectory ? (
+                        <ChevronUp className="h-4 w-4" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4" />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="pt-2.5 border-t border-[#2D1F45]/80 flex items-center justify-between text-xs text-[#E2C26D] font-semibold">
+                      <span>بوابة دخول {org.name}</span>
+                      <ArrowLeft className="h-4 w-4 text-[#D4AF37]" />
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Government Institutions Directory inside الحكومة card */}
+          {showGovDirectory && (
+            <div className="rounded-xl border border-[#D4AF37]/40 bg-[#120D1A] p-6 space-y-6">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 pb-4 border-b border-[#2D1F45]">
+                <div>
+                  <p className="text-xs font-semibold text-[#D4AF37]">السلطة التشريعية - الحكومة</p>
+                  <h3 className="font-display text-xl font-bold text-[#E2C26D] mt-0.5">
+                    مؤسسات ووزارات الحكومة ({ministries.length})
+                  </h3>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#060508] border border-[#2D1F45] w-fit">
+                  {(
+                    [
+                      ['all', 'جميع الجهات'],
+                      ['sovereign', 'الجهات السيادية'],
+                      ['independent', 'المؤسسات المستقلة'],
+                      ['service', 'الوزارات الخدمية'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      onClick={() => setMinistryFilter(val)}
+                      className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        ministryFilter === val
+                          ? 'bg-[#6D28D9] text-white font-semibold border border-[#D4AF37]/40'
+                          : 'text-neutral-300 hover:text-neutral-100'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+                {filteredMinistries.map((m) => (
+                  <div
+                    key={m.id}
+                    className="rounded-xl border border-[#2D1F45] bg-[#060508] p-5 flex flex-col justify-between gap-4"
+                  >
+                    <div className="space-y-3">
+                      <div className="flex items-start gap-3">
+                        <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#6D28D9]/45 bg-[#120D1A] shrink-0 mt-0.5 overflow-hidden p-1">
+                          {m.icon_url?.trim() ? (
+                            <img
+                              src={m.icon_url.trim()}
+                              alt={m.name}
+                              className="h-full w-full object-contain"
+                            />
+                          ) : m.slug === 'parliament' ? (
+                            <Vote className="h-5 w-5 text-[#D4AF37]" />
+                          ) : (
+                            <Building2 className="h-5 w-5 text-[#D4AF37]" />
+                          )}
+                        </div>
+                        <div className="flex-1 space-y-1">
+                          <span className="text-[11px] text-[#D4AF37] font-medium block">
+                            {CATEGORY_LABELS[m.category]}
+                          </span>
+                          <h4 className="font-display text-base font-bold text-neutral-50 leading-snug">
+                            {m.name}
+                          </h4>
+                        </div>
+                      </div>
+                      <p className="text-xs text-neutral-400 leading-relaxed">{m.description}</p>
+                    </div>
+
+                    <div className="pt-3 border-t border-[#2D1F45]/80 space-y-1.5 text-xs">
+                      {m.slug === 'royal-court' ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-neutral-400">ملك الدولة:</span>
+                          <span className="font-semibold text-neutral-200">
+                            {m.leader_name?.trim() || 'Moutaki TOPO'}
+                          </span>
+                        </div>
+                      ) : m.slug === 'king-advisor' ? (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-neutral-400 shrink-0">مستشار الملك:</span>
+                            <span className="font-semibold text-neutral-200 text-left" dir="ltr">
+                              SaulGoodman FakhIR
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-neutral-400 shrink-0">مستشار الملك:</span>
+                            <span className="font-semibold text-neutral-200 text-left" dir="ltr">
+                              Rifi Boss
+                            </span>
+                          </div>
+                        </>
+                      ) : m.slug === 'ombudsman' ? (
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-neutral-400">وسيط المملكة:</span>
+                          <span className="font-semibold text-neutral-200 text-left" dir="ltr">
+                            {m.leader_name?.trim() || 'Nasser Nasfar'}
+                          </span>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-neutral-400">{m.leader_title}:</span>
+                            <span className={m.leader_name?.trim() ? 'font-semibold text-neutral-200' : 'text-amber-400'}>
+                              {m.leader_name?.trim() || 'لا يوجد قائد بعد'}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-neutral-400">النائب:</span>
+                            <span className={m.deputy_name?.trim() ? 'font-semibold text-neutral-200' : 'text-neutral-500'}>
+                              {m.deputy_name?.trim() || 'لا يوجد نائب بعد'}
+                            </span>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* Section: Citizen Space */}
+      <section id="citizen-space" className="border-b border-[#2D1F45] bg-[#0B0810] py-14">
+        <div className="mx-auto max-w-[1280px] px-6">
+          <div className="mb-8">
+            <div className="flex items-center gap-2 text-xs font-semibold text-[#D4AF37] mb-1.5">
+              <Users className="h-4 w-4" />
+              <span>فضاء المواطن والخدمات العامة</span>
+            </div>
+            <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#E2C26D]">
+              فضاء المواطن — الاستعلام والمشاركة المدنية
+            </h2>
+          </div>
+
+          <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6">
+            {/* 5 Citizen Tabs */}
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 p-1 rounded-lg bg-[#060508] border border-[#2D1F45] mb-6 max-w-4xl">
+              <button
+                type="button"
+                onClick={() => setCitizenTab('census')}
+                className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                  citizenTab === 'census'
+                    ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                    : 'text-neutral-300 hover:text-neutral-100'
+                }`}
+              >
+                <Users className="h-3.5 w-3.5 text-[#E2C26D]" />
+                <span>الإحصاء السكاني</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCitizenTab('laws')}
+                className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                  citizenTab === 'laws'
+                    ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                    : 'text-neutral-300 hover:text-neutral-100'
+                }`}
+              >
+                <BookOpen className="h-3.5 w-3.5 text-[#E2C26D]" />
+                <span>عرض القوانين</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCitizenTab('docs')}
+                className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                  citizenTab === 'docs'
+                    ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                    : 'text-neutral-300 hover:text-neutral-100'
+                }`}
+              >
+                <FileText className="h-3.5 w-3.5 text-[#E2C26D]" />
+                <span>طلب الوثائق</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCitizenTab('prices')}
+                className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                  citizenTab === 'prices'
+                    ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                    : 'text-neutral-300 hover:text-neutral-100'
+                }`}
+              >
+                <TrendingUp className="h-3.5 w-3.5 text-[#E2C26D]" />
+                <span>أسعار اليوم</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setCitizenTab('vote')}
+                className={`py-2 px-2 text-xs font-semibold rounded-md transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                  citizenTab === 'vote'
+                    ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                    : 'text-neutral-300 hover:text-neutral-100'
+                }`}
+              >
+                <Vote className="h-3.5 w-3.5 text-[#E2C26D]" />
+                <span>التصويت</span>
+              </button>
+            </div>
+
+            {/* Tab 1: Census (5 Required Fields) */}
+            {citizenTab === 'census' && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+                <div className="lg:col-span-5 space-y-4">
+                  <div className="rounded-xl border border-[#6D28D9]/40 bg-[#060508] p-5 space-y-3">
+                    <p className="text-xs text-[#D4AF37] font-semibold">نتائج الإحصاء السكاني</p>
+                    {liveCensusCount === 0 ? (
+                      <p className="text-sm font-semibold text-neutral-400 py-2">
+                        لا توجد معلومات حاليا
+                      </p>
+                    ) : (
+                      <p className="font-mono tabular-nums text-4xl font-extrabold text-neutral-50">
+                        {liveCensusCount}{' '}
+                        <span className="text-sm font-normal text-neutral-400">مواطن مسجل</span>
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="rounded-lg border border-[#2D1F45] bg-[#060508]/80 p-4 text-xs space-y-2 text-neutral-300">
+                    <p className="font-bold text-[#E2C26D]">ضوابط تسجيل الإحصاء السكاني:</p>
+                    <p>1. الاسم الكامل داخل اللعبة بالإنجليزية فقط.</p>
+                    <p>2. رقم الهوية (Game ID) بالأرقام الصحيحة فقط.</p>
+                    <p>3. العمر داخل المدينة (15 إلى 100 سنة).</p>
+                    <p>4. تحديد الانتماء (حكومي / إجرامي / مدني مستقل) واسم المنظمة المعتمدة.</p>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 rounded-xl border border-[#2D1F45] bg-[#060508] p-6 space-y-4">
+                  <div className="border-b border-[#2D1F45] pb-3">
+                    <h3 className="font-display text-base font-bold text-neutral-100">
+                      استمارة الإحصاء السكاني الموحد
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      سجل بياناتك في قاعدة المواطنين الرسمية لحكومة RP GRAND KSA1
+                    </p>
+                  </div>
+
+                  {censusError && (
+                    <p className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-2 text-xs text-red-300">
+                      {censusError}
+                    </p>
+                  )}
+
+                  {censusSubmitted ? (
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-4 text-xs space-y-2">
+                      <p className="font-bold text-emerald-300 inline-flex items-center gap-1.5">
+                        <CheckCircle2 className="h-4 w-4" />
+                        <span>تم تسجيل بياناتك في قاعدة المواطنين بنجاح</span>
+                      </p>
+                      <p className="text-neutral-300">
+                        الاسم: <span dir="ltr">{censusForm.fullName}</span> · Game ID:{' '}
+                        <span className="font-mono">{censusForm.gameId}</span> · العمر: {censusForm.age} ·
+                        الانتماء: {censusForm.affiliationType} ({censusForm.organizationName})
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCensusSubmitted(false);
+                          setCensusForm({
+                            fullName: '',
+                            gameId: '',
+                            age: '22',
+                            isOrgMember: 'لا',
+                            affiliationType: 'مدني مستقل',
+                            organizationName: 'بدون منظمة / مستقل',
+                            occupation: '',
+                          });
+                        }}
+                        className="text-xs text-emerald-400 hover:underline pt-1 cursor-pointer"
+                      >
+                        تسجيل مشاركة أخرى
+                      </button>
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setCensusError('');
+                        setCensusSubmitting(true);
+                        try {
+                          const res = await apiRequest<{ ok: boolean; count: number }>('/api/public/census', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              full_name: censusForm.fullName.trim(),
+                              game_id: censusForm.gameId.trim(),
+                              age: Number(censusForm.age),
+                              is_org_member: censusForm.isOrgMember,
+                              affiliation_type: censusForm.affiliationType,
+                              organization_name:
+                                censusForm.isOrgMember === 'لا'
+                                  ? 'بدون منظمة / مستقل'
+                                  : censusForm.organizationName,
+                              occupation: censusForm.occupation.trim() || censusForm.affiliationType,
+                            }),
+                          });
+                          setLiveCensusCount(res.count);
+                          setCensusSubmitted(true);
+                        } catch (err) {
+                          setCensusError(err instanceof Error ? err.message : 'تعذر تسجيل المشاركة.');
+                        } finally {
+                          setCensusSubmitting(false);
+                        }
+                      }}
+                      className="space-y-3.5 text-xs"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-neutral-300 mb-1">1. الاسم الكامل (بالإنجليزية)</label>
+                          <input
+                            type="text"
+                            required
+                            dir="ltr"
+                            value={censusForm.fullName}
+                            onChange={(e) => setCensusForm({ ...censusForm, fullName: e.target.value })}
+                            placeholder="e.g. Ahmad AlQahtani"
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-neutral-300 mb-1">2. رقم الهوية (Game ID - أرقام فقط)</label>
+                          <input
+                            type="text"
+                            required
+                            inputMode="numeric"
+                            pattern="[1-9][0-9]{1,11}"
+                            value={censusForm.gameId}
+                            onChange={(e) => setCensusForm({ ...censusForm, gameId: e.target.value.replace(/\s+/g, '') })}
+                            placeholder="مثال: 352861"
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        <div>
+                          <label className="block text-neutral-300 mb-1">3. العمر (15 - 100)</label>
+                          <input
+                            type="number"
+                            required
+                            min={15}
+                            max={100}
+                            value={censusForm.age}
+                            onChange={(e) => setCensusForm({ ...censusForm, age: e.target.value })}
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-neutral-300 mb-1">4. هل أنت عضو في منظمة؟</label>
+                          <select
+                            value={censusForm.isOrgMember}
+                            onChange={(e) => {
+                              const val = e.target.value as 'نعم' | 'لا';
+                              setCensusForm({
+                                ...censusForm,
+                                isOrgMember: val,
+                                affiliationType: val === 'لا' ? 'مدني مستقل' : censusForm.affiliationType,
+                                organizationName:
+                                  val === 'لا' ? 'بدون منظمة / مستقل' : censusForm.organizationName,
+                              });
+                            }}
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          >
+                            <option value="نعم">نعم</option>
+                            <option value="لا">لا</option>
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-neutral-300 mb-1">5. نوع الانتماء</label>
+                          <select
+                            value={censusForm.affiliationType}
+                            onChange={(e) =>
+                              setCensusForm({
+                                ...censusForm,
+                                affiliationType: e.target.value as 'حكومي' | 'إجرامي' | 'مدني مستقل',
+                              })
+                            }
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          >
+                            <option value="حكومي">حكومي</option>
+                            <option value="إجرامي">إجرامي</option>
+                            <option value="مدني مستقل">مدني مستقل</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-neutral-300 mb-1">اسم المنظمة المعتمدة</label>
+                          <select
+                            value={
+                              censusForm.isOrgMember === 'لا'
+                                ? 'بدون منظمة / مستقل'
+                                : censusForm.organizationName
+                            }
+                            disabled={censusForm.isOrgMember === 'لا'}
+                            onChange={(e) => setCensusForm({ ...censusForm, organizationName: e.target.value })}
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 disabled:opacity-60 focus:border-[#7C3AED] focus:outline-none"
+                          >
+                            {APPROVED_CENSUS_ORGANIZATIONS.map((org) => (
+                              <option key={org} value={org}>
+                                {org}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-neutral-300 mb-1">المهنة أو النشاط (اختياري)</label>
+                          <input
+                            type="text"
+                            value={censusForm.occupation}
+                            onChange={(e) => setCensusForm({ ...censusForm, occupation: e.target.value })}
+                            placeholder="مثال: تاجر / موظف / مواطن"
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+
+                      <button
+                        type="submit"
+                        disabled={censusSubmitting}
+                        className="w-full py-2.5 text-xs font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/45 rounded-lg transition-colors cursor-pointer disabled:opacity-60"
+                      >
+                        {censusSubmitting ? 'جاري التسجيل...' : 'تسجيل وتأكيد المشاركة في الإحصاء'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Tab 2: Approved Laws */}
+            {citizenTab === 'laws' && (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#2D1F45]">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-[#E2C26D]">
+                      القوانين المعتمدة والمنشورة للمواطنين ({laws.length})
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      جميع القوانين السارية بعد موافقة الملك والإدارة العليا
+                    </p>
+                  </div>
+                  <input
+                    type="text"
+                    value={citizenLawSearch}
+                    onChange={(e) => setCitizenLawSearch(e.target.value)}
+                    placeholder="ابحث برقم القانون أو العنوان..."
+                    className="w-full sm:w-64 rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                  />
+                </div>
+                {laws.length === 0 ? (
+                  <div className="rounded-lg border border-[#2D1F45] bg-[#060508] p-8 text-center text-sm text-neutral-400">
+                    لا توجد معلومات حاليا
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                    {laws
+                      .filter((l) => {
+                        const q = citizenLawSearch.trim().toLowerCase();
+                        return (
+                          !q ||
+                          l.title.toLowerCase().includes(q) ||
+                          l.code_number.toLowerCase().includes(q) ||
+                          l.category.toLowerCase().includes(q)
+                        );
+                      })
+                      .map((law) => (
+                        <div
+                          key={law.id}
+                          className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 flex flex-col justify-between gap-3"
+                        >
+                          <div className="space-y-1">
+                            <div className="flex items-center justify-between gap-2 text-neutral-400">
+                              <span className="font-mono text-[#D4AF37]">{law.code_number}</span>
+                              <span>{law.category}</span>
+                            </div>
+                            <h4 className="font-display text-sm font-bold text-neutral-100">{law.title}</h4>
+                            <p className="text-neutral-400 leading-relaxed">{law.summary}</p>
+                          </div>
+                          <div className="flex items-center gap-2 pt-2 border-t border-[#2D1F45]/60">
+                            <button
+                              type="button"
+                              onClick={() => setSelectedLaw(law)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-neutral-100 bg-[#1A1128] border border-[#6D28D9]/40 hover:bg-[#6D28D9] rounded cursor-pointer"
+                            >
+                              <BookOpen className="h-3.5 w-3.5 text-[#D4AF37]" />
+                              <span>قراءة القانون</span>
+                            </button>
+                            {law.has_pdf && (
+                              <a
+                                href={`/api/public/laws/${law.id}/pdf`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 font-semibold text-white bg-[#6D28D9] hover:bg-[#7C3AED] rounded"
+                              >
+                                <FileDown className="h-3.5 w-3.5 text-[#E2C26D]" />
+                                <span>تحميل PDF</span>
+                              </a>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tab 3: Document Requests & Tracking */}
+            {citizenTab === 'docs' && (
+              <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start text-xs">
+                <div className="lg:col-span-7 rounded-xl border border-[#2D1F45] bg-[#060508] p-5 space-y-4">
+                  <h3 className="font-display text-base font-bold text-[#E2C26D]">
+                    تقديم طلب استخراج وثيقة رسمية
+                  </h3>
+                  {docError && (
+                    <p className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-2 text-red-300">
+                      {docError}
+                    </p>
+                  )}
+                  {createdDocReq ? (
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-950/30 p-4 space-y-2">
+                      <p className="font-bold text-emerald-300">تم تسجيل طلب الوثيقة بنجاح</p>
+                      <p className="text-neutral-200">
+                        رمز التتبع: <span className="font-mono text-[#D4AF37] font-bold">{createdDocReq.tracking_code}</span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCreatedDocReq(null);
+                          setDocForm({
+                            citizen_name: '',
+                            citizen_game_id: '',
+                            document_type: 'بطاقة هوية وطنية',
+                            details: '',
+                          });
+                        }}
+                        className="text-emerald-400 hover:underline cursor-pointer"
+                      >
+                        تقديم طلب آخر
+                      </button>
+                    </div>
+                  ) : (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setDocError('');
+                        setDocSubmitting(true);
+                        try {
+                          const res = await apiRequest<{ request: CitizenDocumentRequest }>(
+                            '/api/public/citizen-documents',
+                            {
+                              method: 'POST',
+                              body: JSON.stringify(docForm),
+                            },
+                          );
+                          setCreatedDocReq(res.request);
+                          setDocTrackCode(res.request.tracking_code);
+                        } catch (err) {
+                          setDocError(err instanceof Error ? err.message : 'تعذر تقديم الطلب.');
+                        } finally {
+                          setDocSubmitting(false);
+                        }
+                      }}
+                      className="space-y-3"
+                    >
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-neutral-300 mb-1">الاسم داخل اللعبة (بالإنجليزية)</label>
+                          <input
+                            type="text"
+                            required
+                            dir="ltr"
+                            value={docForm.citizen_name}
+                            onChange={(e) => setDocForm({ ...docForm, citizen_name: e.target.value })}
+                            placeholder="e.g. Khalid Noor"
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-neutral-300 mb-1">رقم الهوية (Game ID)</label>
+                          <input
+                            type="text"
+                            required
+                            inputMode="numeric"
+                            pattern="[1-9][0-9]{1,11}"
+                            value={docForm.citizen_game_id}
+                            onChange={(e) =>
+                              setDocForm({ ...docForm, citizen_game_id: e.target.value.replace(/\s+/g, '') })
+                            }
+                            placeholder="مثال: 352861"
+                            className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                      <div>
+                        <label className="block text-neutral-300 mb-1">نوع الوثيقة المطلوبة</label>
+                        <select
+                          value={docForm.document_type}
+                          onChange={(e) => setDocForm({ ...docForm, document_type: e.target.value })}
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                        >
+                          <option value="بطاقة هوية وطنية">بطاقة هوية وطنية</option>
+                          <option value="شهادة حسن سيرة وسلوك">شهادة حسن سيرة وسلوك</option>
+                          <option value="رخصة ممارسة نشاط">رخصة ممارسة نشاط</option>
+                          <option value="إفادة قيد وظيفي أو مدني">إفادة قيد وظيفي أو مدني</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-neutral-300 mb-1">تفاصيل الطلب</label>
+                        <textarea
+                          rows={3}
+                          value={docForm.details}
+                          onChange={(e) => setDocForm({ ...docForm, details: e.target.value })}
+                          placeholder="اذكر سبب أو تفاصيل الوثيقة المطلوبة..."
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        disabled={docSubmitting}
+                        className="w-full py-2.5 font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/45 rounded-lg cursor-pointer disabled:opacity-60"
+                      >
+                        {docSubmitting ? 'جاري الإرسال...' : 'إرسال طلب الوثيقة'}
+                      </button>
+                    </form>
+                  )}
+                </div>
+
+                <div className="lg:col-span-5 rounded-xl border border-[#2D1F45] bg-[#060508] p-5 space-y-3">
+                  <h3 className="font-display text-base font-bold text-neutral-100">تتبع حالة طلب الوثيقة</h3>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={docTrackCode}
+                      onChange={(e) => setDocTrackCode(e.target.value)}
+                      placeholder="DOC-KSA-..."
+                      className="flex-1 rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={docTrackLoading}
+                      onClick={async () => {
+                        if (!docTrackCode.trim()) return;
+                        setDocTrackLoading(true);
+                        setDocTrackError('');
+                        try {
+                          const res = await apiRequest<{ request: CitizenDocumentRequest }>(
+                            `/api/public/citizen-documents/track?code=${encodeURIComponent(docTrackCode.trim())}`,
+                          );
+                          setDocTrackResult(res.request);
+                        } catch (err) {
+                          setDocTrackResult(null);
+                          setDocTrackError(err instanceof Error ? err.message : 'لم يتم العثور على الطلب.');
+                        } finally {
+                          setDocTrackLoading(false);
+                        }
+                      }}
+                      className="px-4 py-2 font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] rounded-lg cursor-pointer"
+                    >
+                      بحث
+                    </button>
+                  </div>
+                  {docTrackError && <p className="text-red-300">{docTrackError}</p>}
+                  {docTrackResult && (
+                    <div className="rounded-lg border border-[#2D1F45] bg-[#120D1A] p-3.5 space-y-1.5">
+                      <p className="font-bold text-[#E2C26D]">{docTrackResult.document_type}</p>
+                      <p className="text-neutral-300">
+                        الحالة:{' '}
+                        <span className="font-bold text-emerald-300">
+                          {docTrackResult.status === 'issued'
+                            ? 'جاهز للاستلام'
+                            : docTrackResult.status === 'approved'
+                            ? 'معتمد'
+                            : docTrackResult.status === 'under_review'
+                            ? 'قيد المعالجة'
+                            : docTrackResult.status === 'rejected'
+                            ? 'مرفوض'
+                            : 'قيد الانتظار'}
+                        </span>
+                      </p>
+                      {docTrackResult.official_note && (
+                        <p className="text-neutral-400">ملاحظة الإدارة: {docTrackResult.official_note}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Tab 4: Today's Prices (from Finance Ministry DB only) */}
+            {citizenTab === 'prices' && (
+              <div className="space-y-4">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pb-3 border-b border-[#2D1F45]">
+                  <div>
+                    <h3 className="font-display text-base font-bold text-[#E2C26D]">
+                      أسعار اليوم المعتمدة {priceDate ? `(${priceDate})` : ''}
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      تُحدد وتُحدث من وزارة المالية والاقتصاد
+                    </p>
+                  </div>
+                  <span className="text-xs text-emerald-400 bg-emerald-950/40 border border-emerald-500/30 px-3 py-1 rounded-lg w-fit">
+                    وزارة المالية والاقتصاد
+                  </span>
+                </div>
+
+                {marketLoading ? (
+                  <p className="py-8 text-center text-xs text-neutral-400">جاري التحميل...</p>
+                ) : marketProducts.length === 0 ? (
+                  <div className="rounded-lg border border-[#2D1F45] bg-[#060508] p-8 text-center text-sm text-neutral-400">
+                    لا توجد معلومات حاليا
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 text-xs">
+                    {marketProducts.map((p) => (
+                      <div
+                        key={p.id}
+                        className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 space-y-2 select-none"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-neutral-100">{p.name}</span>
+                          <span className="font-mono text-[#D4AF37] font-bold">
+                            {p.reference_price.toLocaleString()} ر.س
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between text-[11px] text-neutral-400 border-t border-[#2D1F45]/60 pt-1.5">
+                          <span>الفئة: {p.category_name}</span>
+                          <span>
+                            النطاق: {p.min_sell_price} - {p.max_sell_price}
+                          </span>
+                        </div>
+                        <p className="text-[10px] text-neutral-400">
+                          تاريخ التحديد: {formatDateAr(p.updated_at)}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Tab 5: Voting & Family Parties */}
+            {citizenTab === 'vote' && (
+              <div className="space-y-6">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 pb-4 border-b border-[#2D1F45]">
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-[#E2C26D]">
+                      التصويت والانتخابات وتأسيس أحزاب العائلات
+                    </h3>
+                    <p className="text-xs text-neutral-400 mt-0.5">
+                      مسار تأسيس الحزب: رئيس / قائد العائلة يقدم الطلب (يستوفي الشروط) ← مراجعة الملك (الديوان الملكي) ← مراجعة الإدارة النهائية ← النشر.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-1 p-1 rounded-lg bg-[#060508] border border-[#2D1F45]">
+                    <button
+                      type="button"
+                      onClick={() => setPartySubTab('list')}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                        partySubTab === 'list'
+                          ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                          : 'text-neutral-300 hover:text-neutral-100'
+                      }`}
+                    >
+                      الأحزاب المعتمدة ({familyParties.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPartySubTab('apply')}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                        partySubTab === 'apply'
+                          ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                          : 'text-neutral-300 hover:text-neutral-100'
+                      }`}
+                    >
+                      طلب تأسيس حزب باسم العائلة
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPartySubTab('track')}
+                      className={`px-3 py-1.5 text-xs font-semibold rounded-md cursor-pointer ${
+                        partySubTab === 'track'
+                          ? 'bg-[#6D28D9] text-white border border-[#D4AF37]/40'
+                          : 'text-neutral-300 hover:text-neutral-100'
+                      }`}
+                    >
+                      تتبع طلب الحزب وتعديله
+                    </button>
+                  </div>
+                </div>
+
+                {partySubTab === 'list' && (
+                  <div>
+                    {familyParties.length === 0 ? (
+                      <div className="rounded-xl border border-[#2D1F45] bg-[#060508] p-10 text-center space-y-2">
+                        <Vote className="h-8 w-8 text-[#D4AF37] mx-auto opacity-75" />
+                        <h4 className="font-display text-base font-bold text-neutral-200">لا توجد معلومات حاليا</h4>
+                        <p className="text-xs text-neutral-400">لم يتم اعتماد أي حزب عائلي بعد.</p>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+                        {familyParties.map((party) => (
+                          <div key={party.id} className="rounded-xl border border-[#D4AF37]/40 bg-[#060508] p-5 space-y-3">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[#D4AF37]">{party.tracking_code}</span>
+                              <span className="px-2 py-0.5 rounded bg-emerald-950/50 text-emerald-300 border border-emerald-500/30 font-semibold">
+                                {party.status_label || 'معتمد'}
+                              </span>
+                            </div>
+                            <h4 className="font-display text-base font-bold text-[#E2C26D]">{party.party_name}</h4>
+                            <p className="text-neutral-300">
+                              عائلة <strong className="text-neutral-100">{party.family_name}</strong> · رئيس العائلة: <span dir="ltr">{party.leader_name}</span>
+                            </p>
+                            <p className="text-neutral-400">عدد الأعضاء: {party.member_count} عضواً</p>
+                            <p className="text-neutral-200 leading-relaxed pt-2 border-t border-[#2D1F45]">{party.program}</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {partySubTab === 'apply' && (
+                  <form onSubmit={handlePartySubmit} className="max-w-2xl mx-auto rounded-xl border border-[#6D28D9]/45 bg-[#060508] p-6 space-y-4 text-xs">
+                    <h4 className="font-display text-base font-bold text-[#E2C26D] pb-3 border-b border-[#2D1F45]">
+                      استمارة طلب تأسيس حزب سياسي باسم العائلة
+                    </h4>
+
+                    {createdParty && (
+                      <div className="rounded-lg border border-emerald-500/40 bg-emerald-950/30 p-4 space-y-2">
+                        <p className="font-bold text-emerald-300">
+                          تم تقديم طلب تأسيس الحزب بنجاح وهو الآن (بانتظار مراجعة الملك). احتفظ برمز التتبع:
+                        </p>
+                        <div className="flex items-center justify-between bg-[#060508] px-3 py-2 rounded border border-emerald-500/30 font-mono text-[#D4AF37] text-sm font-bold">
+                          <span>{createdParty.tracking_code}</span>
+                          <button type="button" onClick={() => handleCopy(createdParty.tracking_code)} className="text-emerald-300 hover:text-white cursor-pointer text-xs">
+                            نسخ الرمز
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {partyError && (
+                      <p className="rounded-lg border border-red-500/30 bg-red-950/30 px-3 py-2 text-red-300">{partyError}</p>
+                    )}
+
+                    <label className="flex items-center gap-2.5 rounded-lg border border-[#D4AF37]/40 bg-[#120D1A] p-3 text-neutral-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={partyForm.is_family_head}
+                        onChange={(e) => setPartyForm({ ...partyForm, is_family_head: e.target.checked })}
+                        className="accent-[#6D28D9] h-4 w-4"
+                        required
+                      />
+                      <span className="font-semibold text-[#E2C26D]">
+                        أؤكد أنني رئيس / قائد / صاحب العائلة المخول بتقديم هذا الطلب رسمياً
+                      </span>
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                      <div>
+                        <label className="block text-neutral-300 mb-1">اسم العائلة</label>
+                        <input
+                          type="text"
+                          required
+                          value={partyForm.family_name}
+                          onChange={(e) => setPartyForm({ ...partyForm, family_name: e.target.value })}
+                          placeholder="مثال: Al-Harbi"
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-neutral-300 mb-1">اسم الحزب باسم العائلة</label>
+                        <input
+                          type="text"
+                          required
+                          value={partyForm.party_name}
+                          onChange={(e) => setPartyForm({ ...partyForm, party_name: e.target.value })}
+                          placeholder="مثال: حزب عائلة الحربي الوطني"
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                      <div className="sm:col-span-2">
+                        <label className="block text-neutral-300 mb-1">اسم رئيس العائلة (بالإنجليزية تماماً كما في Sheets)</label>
+                        <input
+                          type="text"
+                          required
+                          dir="ltr"
+                          value={partyForm.leader_name}
+                          onChange={(e) => setPartyForm({ ...partyForm, leader_name: e.target.value })}
+                          placeholder="FirstName LastName"
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-neutral-300 mb-1">Game ID لرئيس العائلة</label>
+                        <input
+                          type="text"
+                          required
+                          value={partyForm.leader_game_id}
+                          onChange={(e) => setPartyForm({ ...partyForm, leader_game_id: e.target.value })}
+                          placeholder="مثال: 412590"
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-neutral-300 mb-1">عدد أعضاء العائلة (الحد الأدنى 5)</label>
+                      <input
+                        type="number"
+                        required
+                        min={5}
+                        value={partyForm.member_count}
+                        onChange={(e) => setPartyForm({ ...partyForm, member_count: Number(e.target.value) })}
+                        className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-neutral-300 mb-1">برنامج الحزب وأهدافه</label>
+                      <textarea
+                        rows={4}
+                        required
+                        value={partyForm.program}
+                        onChange={(e) => setPartyForm({ ...partyForm, program: e.target.value })}
+                        placeholder="اشرح برنامج وأهداف الحزب السياسي باسم العائلة..."
+                        className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                      />
+                    </div>
+
+                    <div>
+                      <label className="block text-neutral-300 mb-1">شعار الحزب (رابط صورة اختياري https://...)</label>
+                      <input
+                        type="url"
+                        dir="ltr"
+                        value={partyForm.logo_url}
+                        onChange={(e) => setPartyForm({ ...partyForm, logo_url: e.target.value })}
+                        placeholder="https://..."
+                        className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 font-mono text-neutral-100"
+                      />
+                    </div>
+
+                    <button
+                      type="submit"
+                      disabled={partySubmitting}
+                      className="w-full py-2.5 font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/45 rounded-lg cursor-pointer disabled:opacity-60"
+                    >
+                      {partySubmitting ? 'جاري الإرسال...' : 'إرسال طلب تأسيس الحزب للديوان الملكي'}
+                    </button>
+                  </form>
+                )}
+
+                {partySubTab === 'track' && (
+                  <div className="max-w-xl mx-auto space-y-4">
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        value={partyTrackCode}
+                        onChange={(e) => setPartyTrackCode(e.target.value)}
+                        placeholder="أدخل رمز تتبع طلب الحزب (مثال: PTY-XXXX)"
+                        className="flex-1 rounded-lg border border-[#2D1F45] bg-[#060508] px-3.5 py-2 font-mono text-xs text-neutral-100"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTrackParty}
+                        disabled={partyTrackLoading}
+                        className="px-5 py-2 text-xs font-bold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/40 rounded-lg cursor-pointer"
+                      >
+                        استعلام
+                      </button>
+                    </div>
+
+                    {partyTrackError && <p className="text-xs text-red-300">{partyTrackError}</p>}
+                    {partyNotice && <p className="text-xs text-emerald-300">{partyNotice}</p>}
+
+                    {partyTrackResult && (
+                      <div className="rounded-xl border border-[#2D1F45] bg-[#060508] p-6 space-y-4 text-xs">
+                        <div className="flex items-center justify-between">
+                          <h4 className="font-display text-base font-bold text-[#E2C26D]">{partyTrackResult.party_name}</h4>
+                          <span className="font-mono text-[#D4AF37]">{partyTrackResult.tracking_code}</span>
+                        </div>
+                        <p className="text-neutral-300">
+                          حالة الطلب: <strong className="text-amber-300">{partyTrackResult.status_label}</strong>
+                        </p>
+                        {partyTrackResult.rejection_reason && (
+                          <div className="rounded-lg border border-red-500/40 bg-red-950/30 p-3 space-y-1 text-red-200">
+                            <p className="font-bold">سبب الرفض من الديوان الملكي / الإدارة:</p>
+                            <p>{partyTrackResult.rejection_reason}</p>
+                          </div>
+                        )}
+
+                        {partyTrackResult.status === 'rejected' && (
+                          <div className="space-y-3 pt-4 border-t border-[#2D1F45]">
+                            <p className="font-bold text-[#D4AF37]">تعديل وإعادة إرسال طلب التأسيس:</p>
+                            <input
+                              type="text"
+                              value={editPartyForm.party_name}
+                              onChange={(e) => setEditPartyForm({ ...editPartyForm, party_name: e.target.value })}
+                              placeholder="اسم الحزب المعدل"
+                              className="w-full rounded border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                            />
+                            <textarea
+                              rows={3}
+                              value={editPartyForm.program}
+                              onChange={(e) => setEditPartyForm({ ...editPartyForm, program: e.target.value })}
+                              placeholder="البرنامج المعدل..."
+                              className="w-full rounded border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100"
+                            />
+                            <button
+                              type="button"
+                              disabled={partyEditing}
+                              onClick={() => handleUpdateParty(partyTrackResult.id)}
+                              className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold rounded cursor-pointer"
+                            >
+                              {partyEditing ? 'جاري التعديل...' : 'حفظ التعديلات وإعادة الإرسال للملك'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         </div>
       </section>
@@ -846,7 +2365,7 @@ export function PublicPortal({
                     المجتمع المدني والجمعيات
                   </h3>
                   <p className="text-xs text-neutral-400 mt-0.5">
-                    مسار الاعتماد: رئيس الحكومة أولاً، ثم المراجعة القانونية وإصدار الوصل لدى وسيط المملكة
+                    مسار الاعتماد: رئيس الحكومة أولاً، ثم المراجعة القانونية وإصدار الوصل لدى مؤسسة وسيط المملكة والحكامة الإدارية
                   </p>
                 </div>
                 <FileText className="h-5 w-5 text-[#D4AF37] shrink-0" />
@@ -974,7 +2493,7 @@ export function PublicPortal({
                       onChange={(e) =>
                         setAssocForm({ ...assocForm, founder_name: e.target.value })
                       }
-                      placeholder="الاسم الكامل داخل اللعبة"
+                      placeholder="أدخل الاسم داخل اللعبة (بالإنجليزية)"
                       className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
                     />
                   </div>
@@ -1068,7 +2587,7 @@ export function PublicPortal({
                                 assocTrackResult.temp_receipt_no ||
                                 assocTrackResult.tracking_code,
                               title: assocTrackResult.name,
-                              issuedBy: 'مؤسسة وسيط المملكة — رئاسة الحكومة',
+                              issuedBy: 'مؤسسة وسيط المملكة والحكامة الإدارية — رئاسة الحكومة',
                               dateLabel: formatDateAr(assocTrackResult.updated_at),
                               fields: [
                                 { label: 'رقم التتبع', value: assocTrackResult.tracking_code },
@@ -1127,109 +2646,33 @@ export function PublicPortal({
         </div>
       </section>
 
-      {/* Section 4: Ministries Directory, Real Government Building Showcase, Ranks (1-30) & Honor Roll */}
-      <section id="ministries" className="border-b border-[#2D1F45] py-16">
+      {/* Section 4: Government Building Showcase, Ranks (1-30) & Honor Roll */}
+      <section id="ranks" className="border-b border-[#2D1F45] py-16">
         <div className="mx-auto max-w-[1280px] px-6">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center mb-12">
-            <div className="lg:col-span-6 space-y-3">
-              <p className="text-xs font-semibold text-[#D4AF37]">الهيكلة المؤسسية الحكومية</p>
-              <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#E2C26D]">
-                دليل الوزارات والهيئات الحكومية
-              </h2>
-              <p className="text-sm text-neutral-300 leading-relaxed max-w-2xl">
-                تضم المنظومة الحكومية البوابات التسع الرسمية المعتمدة: الديوان الملكي، ديوان مستشار
-                الملك، المجلس الحكومي، الوزارات الخمس (الداخلية، المالية والاقتصاد، الثقافة والإعلام
-                والتواصل، الحرس الملكي، التشغيل والوظيفة العمومية)، ومؤسسة وسيط المملكة والحكامة الإدارية.
+          {/* Real Government Building: Front & Rear Official Photos */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mb-12">
+            <div className="relative h-56 w-full overflow-hidden rounded-xl border border-[#6D28D9]/45 bg-[#120D1A]">
+              <img
+                src={BUILDING_FRONT_SRC}
+                alt="المبنى الحكومي الرسمي من الأمام"
+                className="h-full w-full object-cover"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#060508]/85 via-transparent to-transparent" />
+              <p className="absolute bottom-3 right-3 text-xs font-semibold text-[#E2C26D]">
+                المبنى الحكومي — الواجهة الأمامية
               </p>
-
-              <div className="pt-2 flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#120D1A] border border-[#2D1F45] w-fit">
-                {(
-                  [
-                    ['all', 'جميع الجهات'],
-                    ['sovereign', 'الجهات السيادية'],
-                    ['independent', 'المؤسسات المستقلة'],
-                    ['service', 'الوزارات الخدمية'],
-                  ] as const
-                ).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    onClick={() => setMinistryFilter(val)}
-                    className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                      ministryFilter === val
-                        ? 'bg-[#6D28D9] text-white font-semibold border border-[#D4AF37]/40'
-                        : 'text-neutral-300 hover:text-neutral-100'
-                    }`}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
             </div>
-
-            {/* Real Government Building: Front & Rear Official Photos */}
-            <div className="lg:col-span-6 grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="relative h-48 w-full overflow-hidden rounded-xl border border-[#6D28D9]/45 bg-[#120D1A]">
-                <img
-                  src={BUILDING_FRONT_SRC}
-                  alt="المبنى الحكومي الرسمي من الأمام"
-                  className="h-full w-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#060508]/85 via-transparent to-transparent" />
-                <p className="absolute bottom-3 right-3 text-xs font-semibold text-[#E2C26D]">
-                  المبنى الحكومي — الواجهة الأمامية
-                </p>
-              </div>
-              <div className="relative h-48 w-full overflow-hidden rounded-xl border border-[#6D28D9]/45 bg-[#120D1A]">
-                <img
-                  src={BUILDING_REAR_SRC}
-                  alt="المبنى الحكومي الرسمي من الخلف"
-                  className="h-full w-full object-cover"
-                />
-                <div className="absolute inset-0 bg-gradient-to-t from-[#060508]/85 via-transparent to-transparent" />
-                <p className="absolute bottom-3 right-3 text-xs font-semibold text-[#E2C26D]">
-                  المبنى الحكومي — الإطلالة الخلفية
-                </p>
-              </div>
+            <div className="relative h-56 w-full overflow-hidden rounded-xl border border-[#6D28D9]/45 bg-[#120D1A]">
+              <img
+                src={BUILDING_REAR_SRC}
+                alt="المبنى الحكومي الرسمي من الخلف"
+                className="h-full w-full object-cover"
+              />
+              <div className="absolute inset-0 bg-gradient-to-t from-[#060508]/85 via-transparent to-transparent" />
+              <p className="absolute bottom-3 right-3 text-xs font-semibold text-[#E2C26D]">
+                المبنى الحكومي — الإطلالة الخلفية
+              </p>
             </div>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 mb-14">
-            {filteredMinistries.map((m) => (
-              <div
-                key={m.id}
-                className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6 flex flex-col justify-between gap-4 hover:border-[#7C3AED]/60 transition-colors"
-              >
-                <div className="space-y-3">
-                  <div className="flex items-start gap-3">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg border border-[#6D28D9]/45 bg-[#060508] text-[#D4AF37] shrink-0 mt-0.5">
-                      <Building2 className="h-5 w-5" />
-                    </div>
-                    <div className="flex-1 space-y-1">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-[11px] text-[#D4AF37] font-medium">
-                          {CATEGORY_LABELS[m.category]}
-                        </span>
-                        {m.accepting_trainees === 1 && (
-                          <span className="text-[11px] text-emerald-400 shrink-0">اختبار القبول متاح</span>
-                        )}
-                      </div>
-                      <h3 className="font-display text-base font-bold text-neutral-50 leading-snug">
-                        {m.name}
-                      </h3>
-                    </div>
-                  </div>
-                  <p className="text-sm text-neutral-400 leading-relaxed">{m.description}</p>
-                </div>
-
-                <div className="pt-3 border-t border-[#2D1F45]/80 flex items-center justify-between text-xs">
-                  <span className="text-neutral-400">{m.leader_title}</span>
-                  <span className="font-semibold text-neutral-200">
-                    {m.leader_name?.trim() || 'شاغر — بانتظار التكليف'}
-                  </span>
-                </div>
-              </div>
-            ))}
           </div>
 
           {/* Official Government Ranks Ladder (1 - 30) */}
@@ -1332,15 +2775,14 @@ export function PublicPortal({
                 بوابة المقترحات والتظلمات والشكاوى
               </h2>
               <p className="text-sm text-neutral-300 leading-relaxed">
-                يُوجَّه كل طلب تلقائياً حسب تصنيفه ومجاله إلى الجهة الحكومية المختصة أو مؤسسة
-                وسيط المملكة، مع دعم التقديم باسم مستعار في التظلمات الحساسة بحيث تبقى الهوية
-                الحقيقية محجوبة ولا يطّلع عليها إلا مؤسسة وسيط المملكة والجهة الرقابية المخولة.
+                تصل الشكاوى والتظلمات أولاً إلى جهاز الشرطة للتحقق والتدقيق، ويمكن تحويلها لاحقاً إلى
+                مكتب التحقيقات الفيدرالي - FBI أو الجهة الحكومية المختصة، مع دعم التقديم باسم مستعار
+                عند الحاجة.
               </p>
 
               <div className="pt-4 space-y-2.5 border-t border-[#2D1F45] text-xs text-neutral-400">
-                <p>· طلبات التظلم والوساطة تُحال مباشرة إلى مؤسسة وسيط المملكة.</p>
-                <p>· المقترحات تُوجَّه تلقائياً حسب الموضوع (ثقافي / اقتصادي / تشريعي / أمني).</p>
-                <p>· الشكاوى تُحال مباشرة إلى الوزارة أو الهيئة الحكومية المعنية أو وسيط المملكة.</p>
+                <p>· تصل الشكاوى والتظلمات إلى الشرطة أولاً، ثم تُحال لاحقاً إلى مكتب التحقيقات الفيدرالي - FBI أو الجهة المختصة.</p>
+                <p>· المقترحات تُوجَّه حسب الموضوع إلى الجهة الحكومية المعنية.</p>
               </div>
 
               {customRequestTypes.length > 0 && (
@@ -1419,17 +2861,24 @@ export function PublicPortal({
                       <label className="block text-xs text-neutral-300 mb-1">نوع الطلب</label>
                       <select
                         value={sugForm.type}
-                        onChange={(e) =>
+                        onChange={(e) => {
+                          const val = e.target.value as 'suggestion' | 'grievance' | 'complaint';
                           setSugForm({
                             ...sugForm,
-                            type: e.target.value as 'suggestion' | 'grievance' | 'complaint',
-                          })
-                        }
+                            type: val,
+                            target_entity:
+                              val === 'suggestion'
+                                ? 'المجلس الحكومي'
+                                : val === 'grievance'
+                                ? 'مؤسسة وسيط المملكة والحكامة الإدارية'
+                                : 'الشرطة - جهاز الأمن والتحقيق',
+                          });
+                        }}
                         className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
                       >
-                        <option value="grievance">طلب وساطة / تظلم (إلى وسيط المملكة)</option>
-                        <option value="suggestion">مقترح تطويري (توجيه تلقائي)</option>
-                        <option value="complaint">شكوى ضد جهة حكومية</option>
+                        <option value="complaint">شكوى رسمية (إحالة أولية إلى جهاز الشرطة)</option>
+                        <option value="grievance">طلب تظلم (يتوجه مباشرة إلى مؤسسة وسيط المملكة والحكامة الإدارية)</option>
+                        <option value="suggestion">مقترح تطويري (توجيه عام)</option>
                       </select>
                     </div>
 
@@ -1441,30 +2890,20 @@ export function PublicPortal({
                           onChange={(e) => setSugForm({ ...sugForm, topic: e.target.value })}
                           className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
                         >
-                          <option value="إداري عام">إداري عام (رئاسة الحكومة)</option>
-                          <option value="ثقافي">ثقافي وجمعيات (وزارة الثقافة)</option>
+                          <option value="إداري عام">إداري عام (المجلس الحكومي)</option>
+                          <option value="ثقافي">ثقافي وجمعيات (وزارة الثقافة والإعلام)</option>
                           <option value="اقتصادي">اقتصادي والأسعار (وزارة المالية)</option>
-                          <option value="تشريعي">تشريعي وحقوقي (وسيط المملكة)</option>
-                          <option value="أمني">أمني ومجتمعي (وزارة الداخلية)</option>
+                          <option value="تشريعي">تشريعي وحقوقي (مؤسسة وسيط المملكة والحكامة الإدارية)</option>
+                          <option value="أمني">أمني ومجتمعي (الشرطة - وزارة الداخلية)</option>
                         </select>
                       </div>
                     ) : (
-                      <div>
-                        <label className="block text-xs text-neutral-300 mb-1">الجهة المعنية</label>
-                        <select
-                          value={sugForm.target_entity}
-                          onChange={(e) =>
-                            setSugForm({ ...sugForm, target_entity: e.target.value })
-                          }
-                          className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
-                        >
-                          <option value="مؤسسة وسيط المملكة">مؤسسة وسيط المملكة</option>
-                          {ministries.map((m) => (
-                            <option key={m.id} value={m.name}>
-                              {m.name}
-                            </option>
-                          ))}
-                        </select>
+                      <div className="flex items-center text-xs text-neutral-300">
+                        <p className="leading-relaxed">
+                          {sugForm.type === 'grievance'
+                            ? '· تظلم رسمي يوجه مباشرة إلى مؤسسة وسيط المملكة والحكامة الإدارية بدون وسيط أو شرطة.'
+                            : '· شكوى رسمية توجه إلى جهاز الشرطة أولاً للتحقيق والتدقيق.'}
+                        </p>
                       </div>
                     )}
                   </div>
@@ -1507,7 +2946,7 @@ export function PublicPortal({
                         onChange={(e) =>
                           setSugForm({ ...sugForm, citizen_name: e.target.value })
                         }
-                        placeholder="الاسم الكامل"
+                        placeholder="أدخل الاسم داخل اللعبة (بالإنجليزية)"
                         className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
                       />
                     </div>
@@ -1611,6 +3050,12 @@ export function PublicPortal({
                         </span>
                       </div>
                       <p className="text-neutral-300 leading-relaxed">{sugTrackResult.details}</p>
+                      {sugTrackResult.police_forward_target && (
+                        <div className="rounded-lg border border-[#6D28D9]/40 bg-[#120D1A] p-2.5 text-xs text-[#E2C26D] flex items-center justify-between">
+                          <span>مسار الإحالة الأمني:</span>
+                          <span className="font-bold">تحويل من الشرطة إلى: {sugTrackResult.police_forward_target}</span>
+                        </div>
+                      )}
                       <div className="pt-3 border-t border-[#2D1F45]">
                         <p className="text-neutral-400 mb-1">الرد الرسمي:</p>
                         <p className="text-neutral-100 leading-relaxed">
@@ -1631,7 +3076,7 @@ export function PublicPortal({
       <footer className="border-t border-[#2D1F45] bg-[#060508] py-8">
         <div className="mx-auto max-w-[1280px] px-6 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-neutral-400">
           <p>
-            البوابة الرقمية الرسمية لحكومة RP GRAND KSA1 · قائد منظمة الحكومة: جلالة الملك Moutaki TOPO
+            البوابة الرقمية الرسمية لحكومة RP GRAND KSA1 · ملك الدولة: Moutaki TOPO
           </p>
           <div className="flex flex-wrap items-center gap-6">
             <a href="#decrees" className="hover:text-[#E2C26D] transition-colors">
@@ -1641,7 +3086,7 @@ export function PublicPortal({
               المكتبة التشريعية
             </a>
             <a href="#market" className="hover:text-[#E2C26D] transition-colors">
-              السوق والأسعار
+              سوق التجار
             </a>
             <button
               type="button"

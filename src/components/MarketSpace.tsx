@@ -28,6 +28,7 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
   const [products, setProducts] = useState<MarketProduct[]>([]);
   const [merchants, setMerchants] = useState<MerchantProfile[]>([]);
   const [news, setNews] = useState<MarketNewsItem[]>([]);
+  const [priceDate, setPriceDate] = useState<string>('');
   const [adminRequests, setAdminRequests] = useState<MarketRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [tab, setTab] = useState<'prices' | 'merchants' | 'requests' | 'news' | 'finance'>('prices');
@@ -75,11 +76,13 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
         products: MarketProduct[];
         merchants: MerchantProfile[];
         news: MarketNewsItem[];
+        priceDate?: string;
       }>('/api/public/market');
       setCategories(pub.categories);
       setProducts(pub.products);
       setMerchants(pub.merchants);
       setNews(pub.news);
+      setPriceDate(pub.priceDate || new Date().toISOString().slice(0, 10));
 
       if (isFinanceAdmin) {
         const adm = await apiRequest<{ requests: MarketRequest[] }>('/api/market/admin');
@@ -106,7 +109,7 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
           proposed_price: Number(reqForm.proposed_price) || 0,
         }),
       });
-      setReqNotice('تم إرسال طلبك / بلاغك إلى وزارة المالية ومؤسسة وسيط المملكة بنجاح.');
+      setReqNotice('تم إرسال طلبك / بلاغك إلى وزارة المالية ومؤسسة وسيط المملكة والحكامة الإدارية بنجاح.');
       setReqForm({
         ...reqForm,
         store_name: '',
@@ -169,11 +172,11 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
   });
 
   const exportPricesPayload = {
-    docType: 'لائحة الأسعار الرسمية للسوق الشعبي',
-    subjectName: 'السوق-الشعبي',
+    docType: 'لائحة الأسعار الرسمية — سوق التجار',
+    subjectName: 'سوق-التجار',
     docNumber: `MKT-${new Date().toISOString().slice(0, 10)}`,
-    title: 'الجدول الدوري المعتمد لأسعار المنتجات وسقوف هامش الربح',
-    issuedBy: 'وزارة المالية والاقتصاد العام — حكومة RP GRAND KSA1',
+    title: 'الجدول اليومي المعتمد لأسعار المنتجات وسقوف هامش الربح',
+    issuedBy: 'وزارة المالية والاقتصاد — حكومة RP GRAND KSA1',
     fields: categories.map((c) => ({
       label: `فئة ${c.name}`,
       value: `سقف الربح الأقصى ${c.max_margin_percent}%`,
@@ -192,13 +195,13 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
           <div>
             <p className="text-xs font-semibold text-[#D4AF37] mb-1.5">
-              إشراف وزارة المالية والاقتصاد العام
+              إشراف وزارة المالية والاقتصاد · تحديث أسعار اليوم ({priceDate || new Date().toISOString().slice(0, 10)})
             </p>
             <h2 className="font-display text-2xl sm:text-3xl font-bold text-[#E2C26D]">
-              فضاء التجار والسوق الشعبي
+              سوق التجار
             </h2>
             <p className="text-sm text-neutral-400 mt-1">
-              الأسعار الدورية المعتمدة، تسقيف هامش الربح، سجل التجار والمخالفات، وإعلانات السوق.
+              الأسعار اليومية المعتمدة من وزارة المالية والاقتصاد، سجل المتاجر المعتمدة، وبلاغات المخالفات.
             </p>
           </div>
           <ExportMenu payload={exportPricesPayload} label="تصدير لائحة الأسعار" />
@@ -453,7 +456,6 @@ export function MarketSpace({ authUser }: MarketSpaceProps) {
                 className="w-full rounded-lg border border-[#2D1F45] bg-[#060508] px-3 py-2 text-xs text-neutral-100"
               >
                 <option value="store_registration">طلب تسجيل متجر جديد (تاجر)</option>
-                <option value="price_change">طلب تعديل تسعيرة منتج (تاجر)</option>
                 <option value="violation_report">الإبلاغ عن تاجر يبيع فوق السعر الرسمي (مواطن)</option>
               </select>
             </div>

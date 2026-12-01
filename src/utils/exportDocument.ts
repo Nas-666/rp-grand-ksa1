@@ -239,7 +239,7 @@ export async function exportProtectedDocument(
     }
   }
 
-  // Footer Signature & Official Seal Block
+  // Footer Signature & Official Seal Placeholder Block
   const footerY = height - 165;
   ctx.strokeStyle = 'rgba(212, 175, 55, 0.35)';
   ctx.beginPath();
@@ -247,13 +247,19 @@ export async function exportProtectedDocument(
   ctx.lineTo(width - padding, footerY);
   ctx.stroke();
 
-  ctx.textAlign = 'right';
+  ctx.save();
+  ctx.setLineDash([6, 6]);
+  ctx.strokeStyle = 'rgba(212, 175, 55, 0.55)';
+  ctx.strokeRect(width - padding - 320, footerY + 22, 320, 82);
+  ctx.restore();
+
+  ctx.textAlign = 'center';
   ctx.fillStyle = '#D4AF37';
   ctx.font = 'bold 20px "Cairo", sans-serif';
-  ctx.fillText('التوقيع والختم الإلكتروني المعتمد', width - padding, footerY + 42);
+  ctx.fillText('الختم هنا - التوقيع هنا', width - padding - 160, footerY + 58);
   ctx.fillStyle = '#B8B0C4';
-  ctx.font = '17px "IBM Plex Sans Arabic", sans-serif';
-  ctx.fillText(`${payload.issuedBy} — حكومة RP GRAND KSA1`, width - padding, footerY + 74);
+  ctx.font = '15px "IBM Plex Sans Arabic", sans-serif';
+  ctx.fillText(`${payload.issuedBy} — حكومة RP GRAND KSA1`, width - padding - 160, footerY + 86);
 
   ctx.textAlign = 'left';
   ctx.fillStyle = '#B8B0C4';

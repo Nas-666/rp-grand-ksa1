@@ -41,6 +41,7 @@ import { KingAdvisorPortal } from './KingAdvisorPortal.tsx';
 import { MarketSpace } from './MarketSpace.tsx';
 import { MinisterWorkspace } from './MinisterWorkspace.tsx';
 import { RoyalCourtPortal } from './RoyalCourtPortal.tsx';
+import { SpecializationWorkspace } from './SpecializationWorkspace.tsx';
 import { SupremeAdminPanel } from './SupremeAdminPanel.tsx';
 import { TraineeExamView } from './TraineeExamView.tsx';
 
@@ -59,6 +60,7 @@ interface DashboardShellProps {
 
 type NavKey =
   | 'profile'
+  | 'ministry_portal'
   | 'trainee_exams'
   | 'hr_requests_tab'
   | 'circulars_tab'
@@ -85,48 +87,55 @@ export function DashboardShell({
   const isSupreme = authUser.role === 'supreme_admin';
   const isAdminGame = authUser.role === 'admin_game';
   const isMerchant = authUser.role === 'merchant';
+  const isSuspended = !isSupreme && (authUser.status !== 'active' || authUser.rank_level === 2);
+  const isTrainee = !isSupreme && (authUser.role === 'trainee' || authUser.rank_level === 3);
   const isEmployee = authUser.role === 'employee';
 
   const isVerifiedMember =
     isSupreme || isAdminGame || isMerchant || authUser.ministry_verified === 'approved';
 
-  const isKing = authUser.rank_level === 30 && isVerifiedMember;
+  const isKing = authUser.rank_level === 30 && isVerifiedMember && !isSuspended;
 
   const canUseEmploymentHR =
     isSupreme ||
     isKing ||
-    (authUser.role === 'minister' &&
+    (!isSuspended &&
+      authUser.role === 'minister' &&
       authUser.ministry_slug === 'ministry-employment' &&
       authUser.rank_level !== 25 &&
       isVerifiedMember);
   const canUseMinisterConsole =
     isSupreme ||
     isKing ||
-    ((authUser.role === 'minister' || authUser.rank_level === 25) && isVerifiedMember) ||
-    ((authUser.rank_level === 28 || authUser.rank_level === 27) && isVerifiedMember) ||
-    (authUser.ministry_slug === 'ombudsman' && isVerifiedMember);
+    (!isSuspended &&
+      (((authUser.role === 'minister' || authUser.rank_level === 25) && isVerifiedMember) ||
+        ((authUser.rank_level === 28 || authUser.rank_level === 27) && isVerifiedMember) ||
+        (authUser.ministry_slug === 'ombudsman' && isVerifiedMember)));
   const canUseCabinet =
     isSupreme ||
-    isAdminGame ||
-    (isVerifiedMember &&
-      ([26, 27, 28, 29, 30].includes(authUser.rank_level) ||
+    (!isSuspended &&
+      !isAdminGame &&
+      isVerifiedMember &&
+      ([27, 28, 30].includes(authUser.rank_level) ||
         authUser.ministry_slug === 'ombudsman' ||
         authUser.ministry_slug === 'government-cabinet'));
   const canTakeTraineeExams =
-    isSupreme || ((authUser.role === 'trainee' || isEmployee) && isVerifiedMember);
-  const canUseRoyalCourt = isSupreme || isAdminGame || isKing;
+    !isSuspended && !isAdminGame && (isSupreme || ((isTrainee || isEmployee) && isVerifiedMember));
+  const canUseRoyalCourt = isSupreme || isKing;
   const canUseKingAdvisor =
     isSupreme ||
-    isAdminGame ||
-    (kingAdvisorUnlocked &&
+    (!isSuspended &&
+      !isAdminGame &&
+      kingAdvisorUnlocked &&
       isVerifiedMember &&
       (authUser.rank_level === 29 || authUser.rank_level === 30));
   const canUseMarket =
     isSupreme ||
-    isAdminGame ||
     isKing ||
     isMerchant ||
-    (authUser.role === 'minister' &&
+    (!isSuspended &&
+      !isAdminGame &&
+      authUser.role === 'minister' &&
       authUser.ministry_slug === 'ministry-finance' &&
       authUser.rank_level !== 25 &&
       isVerifiedMember);
@@ -134,6 +143,8 @@ export function DashboardShell({
 
   const defaultTab: NavKey = isSupreme
     ? 'supreme_admin'
+    : isSuspended
+    ? 'ministry_portal'
     : isAdminGame
     ? 'game_admin'
     : isMerchant
@@ -144,12 +155,14 @@ export function DashboardShell({
     ? 'king_advisor'
     : authUser.ministry_slug === 'ombudsman'
     ? 'minister_console'
-    : [26, 27, 28].includes(authUser.rank_level) || authUser.ministry_slug === 'government-cabinet'
+    : [27, 28].includes(authUser.rank_level) || authUser.ministry_slug === 'government-cabinet'
     ? 'cabinet'
-    : authUser.role === 'trainee'
+    : isTrainee
     ? 'trainee_exams'
     : authUser.role === 'minister' || authUser.rank_level === 25
     ? 'minister_console'
+    : authUser.ministry_id
+    ? 'ministry_portal'
     : 'profile';
 
   const [activeNav, setActiveNav] = useState<NavKey>(defaultTab);
@@ -158,6 +171,56 @@ export function DashboardShell({
   const [circulars, setCirculars] = useState<Circular[]>([]);
   const [hrRequests, setHrRequests] = useState<HrRequest[]>([]);
   const [myJoinRequests, setMyJoinRequests] = useState<MinistryJoinRequest[]>([]);
+
+  // Enforce strict single-rank dynamic UI permissions whenever role, rank, or ministry changes
+  useEffect(() => {
+    if (isSuspended) {
+      if (activeNav !== 'ministry_portal' && activeNav !== 'profile') {
+        setActiveNav('ministry_portal');
+      }
+      return;
+    }
+
+    const allowedKeys = new Set<NavKey>(['profile', 'circulars_tab', 'hr_requests_tab']);
+    if (isEmployee) allowedKeys.add('ministry_portal');
+    if (canTakeTraineeExams) allowedKeys.add('trainee_exams');
+    if (canUseEmploymentHR) allowedKeys.add('employment_hr');
+    if (canUseMinisterConsole) allowedKeys.add('minister_console');
+    if (canUseCabinet) allowedKeys.add('cabinet');
+    if (canUseRoyalCourt) allowedKeys.add('royal_court');
+    if (canUseKingAdvisor) allowedKeys.add('king_advisor');
+    if (canUseMarket) allowedKeys.add('market');
+    if (canUseGameAdmin) allowedKeys.add('game_admin');
+    if (isSupreme) allowedKeys.add('supreme_admin');
+
+    if (
+      !allowedKeys.has(activeNav) ||
+      (!isEmployee &&
+        !isTrainee &&
+        (activeNav === 'circulars_tab' || activeNav === 'hr_requests_tab' || activeNav === 'ministry_portal'))
+    ) {
+      setActiveNav(defaultTab);
+    }
+  }, [
+    activeNav,
+    authUser.ministry_id,
+    authUser.ministry_slug,
+    authUser.rank_level,
+    authUser.role,
+    canTakeTraineeExams,
+    canUseCabinet,
+    canUseEmploymentHR,
+    canUseGameAdmin,
+    canUseKingAdvisor,
+    canUseMarket,
+    canUseMinisterConsole,
+    canUseRoyalCourt,
+    defaultTab,
+    isEmployee,
+    isSupreme,
+    isSuspended,
+    isTrainee,
+  ]);
 
   // Onboarding Ministry Verification State
   const [selectMinId, setSelectMinId] = useState('');
@@ -171,9 +234,14 @@ export function DashboardShell({
   const [joinMsg, setJoinMsg] = useState('');
   const [joinErr, setJoinErr] = useState('');
 
-  // 3-step Employee/Minister HR Request Flow
+  // 3-step Employee/Minister HR Request Flow (with bidirectional Target Rank <-> Title)
   const [reqType, setReqType] = useState<'transfer' | 'resignation'>('transfer');
   const [targetMinId, setTargetMinId] = useState('');
+  const [targetRank, setTargetRank] = useState<number>(authUser.rank_level);
+  const [targetTitle, setTargetTitle] = useState<string>(
+    resolveRankName(authUser.rank_level, ranks, authUser.title)
+  );
+  const [transferSyncMode, setTransferSyncMode] = useState<'by_rank' | 'by_title'>('by_rank');
   const [reqReason, setReqReason] = useState('');
   const [reqConfirmStep, setReqConfirmStep] = useState(false);
   const [reqNotice, setReqNotice] = useState('');
@@ -261,12 +329,19 @@ export function DashboardShell({
         body: JSON.stringify({
           request_type: reqType,
           target_ministry_id: reqType === 'transfer' && targetMinId ? Number(targetMinId) : null,
+          target_rank: reqType === 'transfer' ? targetRank : null,
+          target_title: reqType === 'transfer' ? targetTitle : null,
+          syncMode: reqType === 'transfer' ? transferSyncMode : undefined,
           reason: reqReason,
         }),
       });
       setReqReason('');
       setReqConfirmStep(false);
-      setReqNotice('تم رفع طلبك الإداري بنجاح للمراجعة من قيادة الجهة.');
+      setReqNotice(
+        reqType === 'transfer'
+          ? 'تم رفع طلب النقل المزدوج بنجاح (يتطلب موافقة الوزير + Super Admin معاً).'
+          : 'تم رفع طلب الاستقالة بنجاح للمراجعة من قيادة الجهة.'
+      );
       await loadPortalData();
     } catch (err) {
       setReqError(err instanceof Error ? err.message : 'تعذر إرسال الطلب.');
@@ -402,15 +477,31 @@ export function DashboardShell({
     );
   }
 
-  // Streamlined 4-button navigation for regular Government Employee
-  const employeeNavItems: Array<{ key: NavKey; label: string; icon: typeof Briefcase }> = [
-    { key: 'profile', label: 'ملفي', icon: Briefcase },
-    { key: 'trainee_exams', label: 'اختباراتي', icon: ClipboardList },
-    { key: 'hr_requests_tab', label: 'طلباتي والانضمام', icon: FileText },
-    { key: 'circulars_tab', label: 'الإعلانات', icon: Bell },
-  ];
+  // Streamlined navigation for Suspended / Trainee / Government Employee (strictly single-rank scoped)
+  const employeeNavItems: Array<{ key: NavKey; label: string; icon: typeof Briefcase }> = isSuspended
+    ? [
+        { key: 'ministry_portal', label: 'حالة الإيقاف الإداري', icon: ShieldAlert },
+        { key: 'profile', label: 'ملفي', icon: Briefcase },
+      ]
+    : isTrainee
+    ? [
+        { key: 'trainee_exams', label: 'الاختبارات الوزارية (المتدرب)', icon: ClipboardList },
+        { key: 'profile', label: 'ملفي', icon: Briefcase },
+        { key: 'circulars_tab', label: 'الإشعارات', icon: Bell },
+      ]
+    : [
+        {
+          key: 'ministry_portal',
+          label: authUser.ministry_name ? `مساحة ${authUser.ministry_name}` : 'مساحة الاختصاص',
+          icon: Building,
+        },
+        { key: 'profile', label: 'ملفي', icon: Briefcase },
+        { key: 'trainee_exams', label: 'الاختبارات', icon: ClipboardList },
+        { key: 'hr_requests_tab', label: 'طلباتي والانضمام', icon: FileText },
+        { key: 'circulars_tab', label: 'الإعلانات', icon: Bell },
+      ];
 
-  // Dynamic navigation strictly gated by authenticated user role & 9-portal rules
+  // Dynamic navigation strictly gated by authenticated user role & single-rank rules
   const fullNavItems: Array<{ key: NavKey; label: string; icon: typeof Briefcase; visible: boolean }> = [
     { key: 'supreme_admin', label: 'لوحة Super Admin', icon: Crown, visible: isSupreme },
     { key: 'game_admin', label: 'مراقبة الإدارة والإعلانات', icon: Eye, visible: canUseGameAdmin },
@@ -429,7 +520,7 @@ export function DashboardShell({
       visible: canUseMinisterConsole,
     },
     { key: 'employment_hr', label: 'وزارة التشغيل (Whitelist)', icon: UserCheck, visible: canUseEmploymentHR },
-    { key: 'market', label: 'السوق والأسعار', icon: ShoppingBag, visible: canUseMarket },
+    { key: 'market', label: 'سوق التجار', icon: ShoppingBag, visible: canUseMarket },
     { key: 'trainee_exams', label: 'الاختبارات الوزارية', icon: ClipboardList, visible: canTakeTraineeExams },
     { key: 'profile', label: 'الملف الوظيفي والتعاميم', icon: Briefcase, visible: true },
   ];
@@ -443,18 +534,10 @@ export function DashboardShell({
           label: kingAdvisorUnlocked ? 'ديوان مستشار الملك' : 'مستشار الملك (مقفلة)',
         },
         { key: 'cabinet' as NavKey, label: 'المجلس الحكومي' },
-        { key: 'minister_console' as NavKey, label: 'إدارة الوزارات التسع' },
+        { key: 'minister_console' as NavKey, label: 'إدارة الوزارات والبوابات' },
         { key: 'employment_hr' as NavKey, label: 'وزارة التشغيل' },
-        { key: 'market' as NavKey, label: 'السوق والأسعار' },
+        { key: 'market' as NavKey, label: 'سوق التجار' },
         { key: 'game_admin' as NavKey, label: 'بوابة المراقبة' },
-      ]
-    : isAdminGame
-    ? [
-        { key: 'game_admin' as NavKey, label: 'إعلانات ومراقبة الجداول' },
-        { key: 'cabinet' as NavKey, label: 'مراقبة المجلس الحكومي' },
-        { key: 'market' as NavKey, label: 'مراقبة السوق' },
-        { key: 'royal_court' as NavKey, label: 'مراقبة الديوان الملكي' },
-        { key: 'king_advisor' as NavKey, label: 'مراقبة ديوان المستشار' },
       ]
     : [];
 
@@ -973,6 +1056,65 @@ export function DashboardShell({
                     )}
                   </div>
 
+                  {reqType === 'transfer' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 rounded-lg border border-[#6D28D9]/35 bg-[#060508] p-3">
+                      <div>
+                        <label className="block text-[11px] text-neutral-400 mb-1">
+                          الرتبة المطلوبة في الجهة الهدف (1–30)
+                        </label>
+                        <select
+                          value={targetRank}
+                          onChange={(e) => {
+                            const nextRank = Number(e.target.value);
+                            setTargetRank(nextRank);
+                            setTargetTitle(resolveRankName(nextRank, ranks));
+                            setTransferSyncMode('by_rank');
+                            setReqConfirmStep(false);
+                          }}
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                        >
+                          {ranks.map((r) => (
+                            <option key={r.rank_number} value={r.rank_number}>
+                              {r.rank_number} — {r.rank_name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] text-neutral-400 mb-1">
+                          المسمى / المنصب المطلوب (ترابط تلقائي بالرتبة)
+                        </label>
+                        <select
+                          value={targetTitle}
+                          onChange={(e) => {
+                            const nextTitle = e.target.value;
+                            setTargetTitle(nextTitle);
+                            setTransferSyncMode('by_title');
+                            const matched = ranks.find(
+                              (r) => r.rank_name.trim() === nextTitle.trim()
+                            );
+                            if (matched) {
+                              setTargetRank(matched.rank_number);
+                            } else if (nextTitle.trim() === 'وزير الدولة') {
+                              setTargetRank(26);
+                            }
+                            setReqConfirmStep(false);
+                          }}
+                          className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                        >
+                          {ranks.map((r) => (
+                            <option key={r.rank_number} value={r.rank_name}>
+                              {r.rank_name} (رتبة {r.rank_number})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <p className="sm:col-span-2 text-[11px] text-amber-300">
+                        ملاحظة: طلب النقل الخارجي يتطلب موافقة مزدوجة من معالي الوزير و Super Admin قبل تحديث رتبتك وصلاحياتك.
+                      </p>
+                    </div>
+                  )}
+
                   <textarea
                     rows={3}
                     required
@@ -989,7 +1131,10 @@ export function DashboardShell({
                     <div className="rounded-lg border border-amber-500/40 bg-amber-950/25 p-3 flex flex-wrap items-center justify-between gap-3">
                       <span className="text-amber-200 font-semibold">
                         الخطوة 3 (التأكيد النهائي): هل أنت متأكد من رفع{' '}
-                        {reqType === 'resignation' ? 'طلب الاستقالة' : 'طلب النقل'}؟
+                        {reqType === 'resignation'
+                          ? 'طلب الاستقالة'
+                          : `طلب النقل برتبة ${targetRank} (${targetTitle})`}
+                        ؟
                       </span>
                       <div className="flex gap-2">
                         <button
@@ -1029,22 +1174,36 @@ export function DashboardShell({
                         >
                           <span>
                             {r.request_type === 'transfer'
-                              ? `نقل إلى ${r.target_ministry_name}`
+                              ? `نقل إلى ${r.target_ministry_name}${
+                                  r.target_rank
+                                    ? ` · الرتبة (${r.target_rank}) ${r.target_title || ''}`
+                                    : ''
+                                }`
                               : 'طلب استقالة'}
                           </span>
                           <span
                             className={
                               r.status === 'approved'
-                                ? 'text-emerald-300'
+                                ? 'text-emerald-300 font-semibold'
                                 : r.status === 'rejected'
-                                ? 'text-red-300'
+                                ? 'text-red-300 font-semibold'
+                                : r.status === 'pending_super_admin'
+                                ? 'text-[#D4AF37] font-semibold'
                                 : 'text-amber-300'
                             }
                           >
                             {r.status === 'approved'
-                              ? 'مقبول'
+                              ? 'معتمد نهائياً (تم التنفيذ)'
                               : r.status === 'rejected'
                               ? 'مرفوض'
+                              : r.status === 'pending_super_admin'
+                              ? 'وافق الوزير — بانتظار موافقة Super Admin'
+                              : r.request_type === 'transfer'
+                              ? `بانتظار موافقة مزدوجة (الوزير: ${
+                                  r.minister_status === 'approved' ? 'تم ✓' : 'معلق'
+                                } · Super Admin: ${
+                                  r.super_admin_status === 'approved' ? 'تم ✓' : 'معلق'
+                                })`
                               : 'قيد المراجعة'}
                           </span>
                         </div>
@@ -1053,6 +1212,15 @@ export function DashboardShell({
                 )}
               </div>
             </div>
+          )}
+
+          {activeNav === 'ministry_portal' && (isEmployee || isSuspended) && (
+            <SpecializationWorkspace
+              authUser={authUser}
+              onOpenExams={canTakeTraineeExams ? () => setActiveNav('trainee_exams') : undefined}
+              onOpenCirculars={!isSuspended ? () => setActiveNav('circulars_tab') : undefined}
+              onOpenHrRequests={!isSuspended ? () => setActiveNav('hr_requests_tab') : undefined}
+            />
           )}
 
           {activeNav === 'trainee_exams' && canTakeTraineeExams && (
@@ -1066,6 +1234,7 @@ export function DashboardShell({
           {activeNav === 'cabinet' && canUseCabinet && (
             <CabinetPortal
               authUser={authUser}
+              ministries={ministries}
               ranks={ranks}
               onRefreshPublic={onRefreshPublic}
               onInspectMinistry={(mId) => {
@@ -1089,13 +1258,18 @@ export function DashboardShell({
           {activeNav === 'royal_court' && canUseRoyalCourt && (
             <RoyalCourtPortal
               authUser={authUser}
+              ministries={ministries}
               ranks={ranks}
               onRefreshPublic={onRefreshPublic}
             />
           )}
 
           {activeNav === 'king_advisor' && canUseKingAdvisor && (
-            <KingAdvisorPortal authUser={authUser} onRefreshPublic={onRefreshPublic} />
+            <KingAdvisorPortal
+              authUser={authUser}
+              ministries={ministries}
+              onRefreshPublic={onRefreshPublic}
+            />
           )}
 
           {activeNav === 'market' && canUseMarket && <MarketSpace authUser={authUser} />}

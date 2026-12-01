@@ -1,10 +1,18 @@
+process.env.DISABLE_HMR = 'true';
 import express from 'express';
 import crypto from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import dotenv from 'dotenv';
 import { createServer as createViteServer } from 'vite';
-import { db, initDatabase, lawsPdfDir, OFFICIAL_LAW_CATEGORIES } from './server/db.ts';
+import {
+  APPROVED_CENSUS_ORGANIZATIONS,
+  db,
+  entityDocsDir,
+  initDatabase,
+  lawsPdfDir,
+  OFFICIAL_LAW_CATEGORIES,
+} from './server/db.ts';
 import {
   type AppRole,
   type AuthedRequest,
@@ -14,6 +22,7 @@ import {
   hashActivationCode,
   hashPassword,
   isEnglishFullName,
+  isValidNumericGameId,
   logAudit,
   requireAuth,
   requireRoles,
@@ -24,6 +33,27 @@ import {
   verifyActivationCode,
   verifyPassword,
 } from './server/auth.ts';
+import {
+  deriveSingleRankRole,
+  deriveSpecialization,
+  getEntityDocMeta,
+  normalizeStatusCode,
+  resolveBidirectionalRankTitle,
+  STATUS_AR_MAP,
+} from './server/rbac.ts';
+import {
+  type AppsScriptChangeHint,
+  getAppsScriptStatus,
+  getConfiguredAppsScriptUrl,
+  getRecentSyncLogs,
+  pullEmployeesFromAppsScript,
+  pullEmployeesIfStale,
+  pushDocumentToAppsScript,
+  pushEmployeeToAppsScript,
+  pushNewEmployeeToAppsScript,
+  syncAllEmployeesToAppsScript,
+  validateAppsScriptUrl,
+} from './server/appsScript.ts';
 
 dotenv.config();
 initDatabase();
@@ -38,6 +68,10 @@ function cleanStr(val: unknown, maxLen = 500): string {
   return val.trim().slice(0, maxLen);
 }
 
+function safeActorId(uid: number): number | null {
+  return uid > 0 ? uid : null;
+}
+
 function makeTrackingCode(prefix: string): string {
   const num = crypto.randomInt(1000, 9999);
   const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
@@ -45,6 +79,7 @@ function makeTrackingCode(prefix: string): string {
 }
 
 function createNotification(userId: number, title: string, message: string) {
+  if (!userId || userId <= 0) return;
   db.prepare('INSERT INTO notifications (user_id, title, message) VALUES (?, ?, ?)').run(
     userId,
     title,
@@ -67,11 +102,224 @@ function setSetting(key: string, val: string) {
   ).run(key, val);
 }
 
+function sanitizeSafeMediaUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 2_000_000) return '';
+  if (trimmed.startsWith('/assets/')) return trimmed.slice(0, 500);
+  if (/^https?:\/\/[^\s<>"]+$/i.test(trimmed)) return trimmed.slice(0, 600);
+  if (/^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,[A-Za-z0-9+/=]+$/.test(trimmed)) {
+    return trimmed;
+  }
+  return '';
+}
+
+function recordEmployeeArchiveAndSyncCitizen(params: {
+  gameId: string;
+  fullName: string;
+  actionType: 'added' | 'departed' | 'dismissed' | 'resigned' | 'promoted' | 'returned';
+  ministryId?: number | null;
+  ministryName?: string;
+  rankLevel?: number | null;
+  title?: string;
+  reason?: string;
+  recordedBy?: string;
+  moveToCitizen?: boolean;
+  moveToEmployee?: boolean;
+}) {
+  db.prepare(
+    `INSERT INTO employee_archive (game_id, full_name, action_type, ministry_id, ministry_name, rank_level, title, reason, recorded_by, effective_date)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, date('now'))`
+  ).run(
+    params.gameId,
+    params.fullName,
+    params.actionType,
+    params.ministryId ?? null,
+    params.ministryName ?? '',
+    params.rankLevel ?? null,
+    params.title ?? '',
+    params.reason ?? '',
+    params.recordedBy ?? 'النظام'
+  );
+
+  if (params.moveToCitizen) {
+    db.prepare(
+      `INSERT INTO citizens (game_id, full_name, is_org_member, affiliation_type, organization_name, status, last_ministry_name, notes, updated_at)
+       VALUES (?, ?, 'لا', 'مدني مستقل', 'بدون منظمة / مستقل', 'citizen', ?, ?, datetime('now'))
+       ON CONFLICT(game_id) DO UPDATE SET
+         full_name = excluded.full_name,
+         is_org_member = 'لا',
+         affiliation_type = 'مدني مستقل',
+         organization_name = 'بدون منظمة / مستقل',
+         status = 'citizen',
+         last_ministry_name = COALESCE(NULLIF(excluded.last_ministry_name, ''), citizens.last_ministry_name),
+         notes = excluded.notes,
+         updated_at = datetime('now')`
+    ).run(params.gameId, params.fullName, params.ministryName ?? '', params.reason ?? '');
+  } else if (params.moveToEmployee) {
+    db.prepare('DELETE FROM citizens WHERE game_id = ?').run(params.gameId);
+  }
+}
+
+function applyPendingDailyUpdates(actorName: string): { appliedCount: number; errors: string[] } {
+  const pending = db
+    .prepare("SELECT * FROM daily_updates WHERE status = 'pending' ORDER BY id ASC")
+    .all() as Array<{
+    id: number;
+    ministry_id: number | null;
+    ministry_name: string;
+    submitted_by_name: string;
+    action_type: 'added' | 'departed' | 'dismissed' | 'resigned' | 'promoted';
+    target_game_id: string;
+    target_full_name: string;
+    new_rank: number | null;
+    new_title: string;
+    notes: string;
+  }>;
+
+  if (pending.length === 0) return { appliedCount: 0, errors: [] };
+
+  let appliedCount = 0;
+  const errors: string[] = [];
+
+  const tx = db.transaction(() => {
+    for (const item of pending) {
+      const existing = db
+        .prepare(
+          `SELECT u.id, u.game_id, u.full_name, u.status, u.rank_level, u.title, u.ministry_id, m.name AS ministry_name
+           FROM users u
+           LEFT JOIN ministries m ON m.id = u.ministry_id
+           WHERE u.game_id = ?`
+        )
+        .get(item.target_game_id) as
+        | {
+            id: number;
+            game_id: string;
+            full_name: string;
+            status: string;
+            rank_level: number;
+            title: string;
+            ministry_id: number | null;
+            ministry_name: string | null;
+          }
+        | undefined;
+
+      if (item.action_type === 'added') {
+        const resolved = resolveBidirectionalRankTitle({
+          rankLevel: item.new_rank ?? 7,
+          title: item.new_title || undefined,
+          syncMode: item.new_rank ? 'by_rank' : 'by_title',
+        });
+        const nextRole = deriveSingleRankRole(resolved.rank_level);
+        const wasNonActive = existing && existing.status !== 'active';
+
+        if (existing) {
+          db.prepare(
+            `UPDATE users
+             SET full_name = ?, role = ?, title = ?, rank_level = ?, ministry_id = COALESCE(?, ministry_id),
+                 status = 'active', is_preassigned = 1, ministry_verified = 'approved'
+             WHERE id = ?`
+          ).run(item.target_full_name, nextRole, resolved.title, resolved.rank_level, item.ministry_id, existing.id);
+        } else {
+          db.prepare(
+            `INSERT INTO users (game_id, full_name, role, title, ministry_id, rank_level, status, is_preassigned, ministry_verified, approval_status)
+             VALUES (?, ?, ?, ?, ?, ?, 'active', 1, 'approved', 'موافق عليه')`
+          ).run(item.target_game_id, item.target_full_name, nextRole, resolved.title, item.ministry_id, resolved.rank_level);
+        }
+
+        recordEmployeeArchiveAndSyncCitizen({
+          gameId: item.target_game_id,
+          fullName: item.target_full_name,
+          actionType: wasNonActive ? 'returned' : 'added',
+          ministryId: item.ministry_id,
+          ministryName: item.ministry_name,
+          rankLevel: resolved.rank_level,
+          title: resolved.title,
+          reason: item.notes || `اعتماد التحديث اليومي (${item.submitted_by_name})`,
+          recordedBy: actorName,
+          moveToEmployee: true,
+        });
+        appliedCount++;
+      } else if (item.action_type === 'departed' || item.action_type === 'dismissed' || item.action_type === 'resigned') {
+        const nextUserStatus = item.action_type === 'dismissed' ? 'dismissed' : item.action_type === 'resigned' ? 'resigned' : 'inactive';
+        if (existing) {
+          db.prepare(
+            "UPDATE users SET status = ?, ministry_id = NULL, is_preassigned = 0, ministry_verified = 'unassigned' WHERE id = ?"
+          ).run(nextUserStatus, existing.id);
+        }
+        recordEmployeeArchiveAndSyncCitizen({
+          gameId: item.target_game_id,
+          fullName: existing?.full_name || item.target_full_name,
+          actionType: item.action_type,
+          ministryId: item.ministry_id || existing?.ministry_id || null,
+          ministryName: item.ministry_name || existing?.ministry_name || '',
+          rankLevel: existing?.rank_level ?? null,
+          title: existing?.title ?? '',
+          reason: item.notes || `اعتماد التحديث اليومي (${item.submitted_by_name})`,
+          recordedBy: actorName,
+          moveToCitizen: true,
+        });
+        appliedCount++;
+      } else if (item.action_type === 'promoted') {
+        if (!existing) {
+          errors.push(`لم يتم العثور على الموظف ${item.target_game_id} للترقية.`);
+          db.prepare("UPDATE daily_updates SET status = 'rejected', applied_at = datetime('now') WHERE id = ?").run(item.id);
+          continue;
+        }
+        const resolved = resolveBidirectionalRankTitle({
+          rankLevel: item.new_rank ?? existing.rank_level,
+          title: item.new_title || undefined,
+          syncMode: item.new_rank ? 'by_rank' : 'by_title',
+          currentRankLevel: existing.rank_level,
+          currentTitle: existing.title,
+        });
+        const nextRole = deriveSingleRankRole(resolved.rank_level);
+        db.prepare('UPDATE users SET rank_level = ?, title = ?, role = ?, status = \'active\' WHERE id = ?').run(
+          resolved.rank_level,
+          resolved.title,
+          nextRole,
+          existing.id
+        );
+        recordEmployeeArchiveAndSyncCitizen({
+          gameId: item.target_game_id,
+          fullName: existing.full_name,
+          actionType: 'promoted',
+          ministryId: item.ministry_id || existing.ministry_id,
+          ministryName: item.ministry_name || existing.ministry_name || '',
+          rankLevel: resolved.rank_level,
+          title: resolved.title,
+          reason: item.notes || `ترقية من التحديث اليومي (${item.submitted_by_name})`,
+          recordedBy: actorName,
+          moveToEmployee: true,
+        });
+        appliedCount++;
+      }
+
+      db.prepare("UPDATE daily_updates SET status = 'applied', applied_at = datetime('now') WHERE id = ?").run(item.id);
+    }
+  });
+
+  tx();
+  if (appliedCount > 0) {
+    logAudit({
+      actorName,
+      actorGameId: 'HIDDEN',
+      actorRole: 'supreme_admin',
+      action: 'اعتماد التحديثات اليومية للوزارات',
+      target: `${appliedCount} تحديث`,
+      reason: 'تطبيق دفعة التحديث اليومي وتحديث الأرشيف والمواطنين',
+    });
+  }
+  return { appliedCount, errors };
+}
+
 // ============================================================================
 // PUBLIC CITIZEN PORTAL & VERIFICATION ENDPOINTS
 // ============================================================================
 
-app.get('/api/public/overview', (_req, res) => {
+app.get('/api/public/overview', async (_req, res) => {
+  await pullEmployeesIfStale(20000);
   const decrees = db
     .prepare(
       `SELECT id, decree_number, title, category, issuing_authority, summary, content,
@@ -83,9 +331,11 @@ app.get('/api/public/overview', (_req, res) => {
 
   const lawsRaw = db
     .prepare(
-      `SELECT id, code_number, title, category, version, summary, content, review_stage, pdf_filename, pdf_stored_name, published_at
+      `SELECT id, code_number, title, category, version, summary, content,
+              CASE WHEN review_stage IN ('مصادق عليه', 'رسمي - منشور في الجريدة') THEN 'رسمي - منشور في الجريدة' ELSE review_stage END AS review_stage,
+              pdf_filename, pdf_stored_name, published_at
        FROM laws
-       WHERE review_stage = 'مصادق عليه'
+       WHERE review_stage IN ('رسمي - منشور في الجريدة', 'مصادق عليه')
        ORDER BY id DESC`
     )
     .all() as Array<Record<string, unknown>>;
@@ -95,13 +345,49 @@ app.get('/api/public/overview', (_req, res) => {
     has_pdf: Boolean(pdf_stored_name),
   }));
 
-  const ministries = db
+  const rawMinistries = db
     .prepare(
-      `SELECT id, slug, name, category, leader_title, leader_name, description, accepting_trainees, display_order
+      `SELECT id, slug, name, category, leader_title, leader_name, COALESCE(icon_url, '') AS icon_url, description, accepting_trainees, display_order
        FROM ministries
+       WHERE slug NOT LIKE 'org-%'
        ORDER BY display_order ASC, id ASC`
     )
-    .all();
+    .all() as Array<{
+    id: number;
+    slug: string;
+    name: string;
+    category: string;
+    leader_title: string;
+    leader_name: string;
+    icon_url: string;
+    description: string;
+    accepting_trainees: number;
+    display_order: number;
+  }>;
+
+  const deputyRows = db
+    .prepare(
+      `SELECT ministry_id, full_name
+       FROM users
+       WHERE ministry_id IS NOT NULL AND status = 'active' AND rank_level IN (25, 27)
+       ORDER BY rank_level DESC, id ASC`
+    )
+    .all() as Array<{ ministry_id: number; full_name: string }>;
+
+  const deputyMap = new Map<number, string>();
+  for (const d of deputyRows) {
+    if (!deputyMap.has(d.ministry_id)) {
+      deputyMap.set(d.ministry_id, d.full_name);
+    }
+  }
+
+  const ministries = rawMinistries.map((m) => ({
+    ...m,
+    deputy_name:
+      m.slug === 'royal-court' || m.slug === 'king-advisor' || m.slug === 'ombudsman'
+        ? ''
+        : deputyMap.get(m.id) || '',
+  }));
 
   const ranks = db
     .prepare('SELECT rank_number, rank_name, updated_at FROM gov_ranks ORDER BY rank_number ASC')
@@ -141,6 +427,8 @@ app.get('/api/public/overview', (_req, res) => {
     .prepare('SELECT id, code, label, target_portal, description FROM custom_request_types ORDER BY id ASC')
     .all();
 
+  const censusCountRow = db.prepare('SELECT COUNT(*) as c FROM census_entries').get() as { c: number };
+
   res.json({
     decrees,
     laws,
@@ -150,6 +438,7 @@ app.get('/api/public/overview', (_req, res) => {
     associations,
     adminAnnouncements,
     customRequestTypes,
+    censusCount: censusCountRow?.c || 0,
     settings: {
       king_advisor_unlocked: getSetting('king_advisor_unlocked', '1') === '1',
       portal_banner_title: getSetting(
@@ -169,7 +458,9 @@ app.get('/api/public/laws/:id/pdf', (req, res) => {
     return;
   }
   const law = db
-    .prepare("SELECT title, pdf_filename, pdf_stored_name FROM laws WHERE id = ? AND review_stage = 'مصادق عليه'")
+    .prepare(
+      "SELECT title, pdf_filename, pdf_stored_name FROM laws WHERE id = ? AND review_stage IN ('رسمي - منشور في الجريدة', 'مصادق عليه')"
+    )
     .get(id) as { title: string; pdf_filename: string; pdf_stored_name: string } | undefined;
 
   if (!law || !law.pdf_stored_name) {
@@ -285,16 +576,48 @@ app.get('/api/public/verify-document', (req, res) => {
     | undefined;
 
   if (law) {
+    const isOfficialGazette = ['رسمي - منشور في الجريدة', 'مصادق عليه'].includes(law.review_stage);
     res.json({
       found: true,
-      valid: law.review_stage === 'مصادق عليه',
-      statusLabel:
-        law.review_stage === 'مصادق عليه' ? 'قانون ساري ومصادق عليه' : `تشريع في مرحلة: ${law.review_stage}`,
+      valid: isOfficialGazette,
+      statusLabel: isOfficialGazette
+        ? 'قانون رسمي - منشور في الجريدة'
+        : 'بانتظار الاعتماد الرسمي للنشر في الجريدة',
       docType: 'وثيقة تشريعية',
       code: law.code_number,
       title: law.title,
       issuedBy: 'المكتبة التشريعية لحكومة RP GRAND KSA1',
       issuedAt: law.published_at,
+    });
+    return;
+  }
+
+  const entityDoc = db
+    .prepare(
+      `SELECT serial_number, title, doc_type, entity_name, created_at
+       FROM entity_documents
+       WHERE UPPER(serial_number) = ?`
+    )
+    .get(code) as
+    | {
+        serial_number: string;
+        title: string;
+        doc_type: string;
+        entity_name: string;
+        created_at: string;
+      }
+    | undefined;
+
+  if (entityDoc) {
+    res.json({
+      found: true,
+      valid: true,
+      statusLabel: 'مستند جهوي رسمي مسجل وموثق برقم تسلسلي',
+      docType: entityDoc.doc_type,
+      code: entityDoc.serial_number,
+      title: entityDoc.title,
+      issuedBy: entityDoc.entity_name,
+      issuedAt: entityDoc.created_at,
     });
     return;
   }
@@ -378,40 +701,42 @@ app.post('/api/public/suggestions', (req, res) => {
     return;
   }
 
-  // Auto-Routing Engine
-  let target_entity = explicitTarget || 'مؤسسة وسيط المملكة';
-  let routed_portal = 'ombudsman';
+  // Strict Routing Engine:
+  // 1. Grievance ('تظلم') -> DIRECT to مؤسسة وسيط المملكة والحكامة الإدارية (NO Police)
+  // 2. Complaint ('شكوى') & Suggestion ('مقترح') -> FIRST to الشرطة (citizen does not pick Ombudsman)
+  let target_entity = 'الشرطة';
+  let routed_portal = 'police';
+  const police_forward_target = '';
 
   if (type === 'grievance') {
-    target_entity = 'مؤسسة وسيط المملكة';
+    target_entity = 'مؤسسة وسيط المملكة والحكامة الإدارية';
     routed_portal = 'ombudsman';
-  } else if (type === 'suggestion') {
+  } else if (type === 'complaint') {
+    target_entity = 'الشرطة';
+    routed_portal = 'police';
+  } else {
     if (topic === 'ثقافي' || explicitTarget.includes('الثقافة')) {
-      target_entity = 'وزارة الثقافة';
+      target_entity = 'وزارة الثقافة والإعلام';
       routed_portal = 'ministry-culture';
     } else if (topic === 'اقتصادي' || topic === 'الأسعار' || explicitTarget.includes('المالية')) {
-      target_entity = 'وزارة المالية والاقتصاد العام';
+      target_entity = 'وزارة المالية والاقتصاد';
       routed_portal = 'ministry-finance';
-    } else if (topic === 'تشريعي' || explicitTarget.includes('وسيط')) {
-      target_entity = 'مؤسسة وسيط المملكة';
-      routed_portal = 'ombudsman';
-    } else if (topic === 'أمني' || explicitTarget.includes('الداخلية')) {
-      target_entity = 'وزارة الداخلية';
-      routed_portal = 'ministry-interior';
+    } else if (topic === 'أمني' || topic === 'إداري عام' || !topic) {
+      target_entity = 'الشرطة';
+      routed_portal = 'police';
     } else {
-      routed_portal = 'government-cabinet';
+      target_entity = 'الشرطة';
+      routed_portal = 'police';
     }
-  } else if (type === 'complaint') {
-    routed_portal = 'ombudsman';
   }
 
-  const prefix = type === 'grievance' ? 'OMB' : type === 'complaint' ? 'CMP' : 'SUG';
+  const prefix = type === 'grievance' ? 'GRV' : type === 'complaint' ? 'POL' : 'SUG';
   const tracking_code = makeTrackingCode(prefix);
 
   const info = db
     .prepare(
-      `INSERT INTO suggestions (tracking_code, type, citizen_name, citizen_game_id, target_entity, subject, details, status, is_anonymous, pseudonym, routed_portal)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?)`
+      `INSERT INTO suggestions (tracking_code, type, citizen_name, citizen_game_id, target_entity, subject, details, status, is_anonymous, pseudonym, routed_portal, police_forward_target)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'received', ?, ?, ?, ?)`
     )
     .run(
       tracking_code,
@@ -423,12 +748,13 @@ app.post('/api/public/suggestions', (req, res) => {
       details,
       is_anonymous,
       pseudonym,
-      routed_portal
+      routed_portal,
+      police_forward_target
     );
 
   const created = db
     .prepare(
-      `SELECT id, tracking_code, type, target_entity, subject, details, status, official_response, routed_portal, is_anonymous, created_at
+      `SELECT id, tracking_code, type, target_entity, subject, details, status, official_response, routed_portal, is_anonymous, police_forward_target, created_at
        FROM suggestions WHERE id = ?`
     )
     .get(Number(info.lastInsertRowid));
@@ -445,7 +771,7 @@ app.get('/api/public/suggestions/track', (req, res) => {
   const row = db
     .prepare(
       `SELECT id, tracking_code, type, target_entity, subject, details,
-              status, official_response, routed_portal, is_anonymous, pseudonym, created_at, updated_at
+              status, official_response, routed_portal, is_anonymous, pseudonym, police_forward_target, created_at, updated_at
        FROM suggestions WHERE UPPER(tracking_code) = ?`
     )
     .get(code);
@@ -455,6 +781,193 @@ app.get('/api/public/suggestions/track', (req, res) => {
     return;
   }
   res.json({ suggestion: row });
+});
+
+// ============================================================================
+// PUBLIC FAMILY-NAMED POLITICAL PARTIES & ELECTIONS
+// ============================================================================
+
+app.get('/api/public/family-parties', (_req, res) => {
+  const parties = db
+    .prepare(
+      `SELECT id, tracking_code, family_name, party_name, leader_name, member_count,
+              program, logo_url, status, status_label, created_at, updated_at
+       FROM family_parties
+       WHERE status = 'approved'
+       ORDER BY id DESC`
+    )
+    .all();
+  res.json({ parties });
+});
+
+app.post('/api/public/family-parties', (req, res) => {
+  const is_family_head = Boolean(req.body?.is_family_head);
+  const family_name = cleanStr(req.body?.family_name, 100);
+  const party_name = cleanStr(req.body?.party_name, 120);
+  const leader_name = cleanStr(req.body?.leader_name, 100);
+  const leader_game_id = cleanStr(req.body?.leader_game_id, 30);
+  const member_count = Math.floor(Number(req.body?.member_count) || 0);
+  const program = cleanStr(req.body?.program, 2500);
+  const logo_url = req.body?.logo_url ? sanitizeSafeMediaUrl(req.body.logo_url) : '';
+
+  if (!is_family_head) {
+    res.status(403).json({
+      error: 'تم رفض الطلب: تأسيس حزب باسم العائلة محصور برئيس / قائد / صاحب العائلة فقط.',
+    });
+    return;
+  }
+  if (!family_name || !party_name || !leader_name || !leader_game_id || !program) {
+    res.status(400).json({ error: 'يرجى استيفاء جميع الحقول الإلزامية لتأسيس الحزب.' });
+    return;
+  }
+  if (!isEnglishFullName(leader_name)) {
+    res.status(400).json({
+      error: 'يجب كتابة اسم رئيس العائلة بالإنجليزية فقط (مثال: MarcoVito AQ) دون ترجمة عربية.',
+    });
+    return;
+  }
+  if (!isValidNumericGameId(leader_game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (Game ID) يجب أن يكون رقماً صحيحاً فقط.' });
+    return;
+  }
+  if (member_count < 5) {
+    res.status(400).json({
+      error: 'تم رفض الطلب: عدد أعضاء العائلة غير كافٍ لتأسيس حزب (الحد الأدنى المطلوب 5 أعضاء).',
+    });
+    return;
+  }
+
+  const dupFamily = db
+    .prepare(
+      "SELECT id FROM family_parties WHERE LOWER(TRIM(family_name)) = LOWER(?) AND status != 'rejected'"
+    )
+    .get(family_name);
+  if (dupFamily) {
+    res.status(409).json({
+      error: 'تم رفض الطلب: اسم العائلة مستخدم مسبقاً في حزب أو طلب تأسيس قائم.',
+    });
+    return;
+  }
+
+  const dupParty = db
+    .prepare(
+      "SELECT id FROM family_parties WHERE LOWER(TRIM(party_name)) = LOWER(?) AND status != 'rejected'"
+    )
+    .get(party_name);
+  if (dupParty) {
+    res.status(409).json({ error: 'تم رفض الطلب: اسم الحزب مستخدم مسبقاً.' });
+    return;
+  }
+
+  const tracking_code = makeTrackingCode('PTY');
+  const info = db
+    .prepare(
+      `INSERT INTO family_parties
+         (tracking_code, family_name, party_name, leader_name, leader_game_id, is_family_head, member_count, program, logo_url, status, status_label)
+       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, 'pending_king', 'بانتظار مراجعة الملك')`
+    )
+    .run(tracking_code, family_name, party_name, leader_name, leader_game_id, member_count, program, logo_url);
+
+  const created = db
+    .prepare(
+      `SELECT id, tracking_code, family_name, party_name, leader_name, member_count, program, logo_url, status, status_label, created_at, updated_at
+       FROM family_parties WHERE id = ?`
+    )
+    .get(Number(info.lastInsertRowid));
+
+  res.status(201).json({ party: created });
+});
+
+app.get('/api/public/family-parties/track', (req, res) => {
+  const code = cleanStr(req.query.code, 40).toUpperCase();
+  if (!code) {
+    res.status(400).json({ error: 'يرجى إدخال رمز تتبع طلب الحزب.' });
+    return;
+  }
+  const row = db
+    .prepare(
+      `SELECT id, tracking_code, family_name, party_name, leader_name, member_count, program, logo_url,
+              status, status_label, rejection_reason, created_at, updated_at
+       FROM family_parties WHERE UPPER(tracking_code) = ?`
+    )
+    .get(code);
+  if (!row) {
+    res.status(404).json({ error: 'لم يتم العثور على طلب حزب بهذا الرمز.' });
+    return;
+  }
+  res.json({ party: row });
+});
+
+app.put('/api/public/family-parties/:id', (req, res) => {
+  const id = Number(req.params.id);
+  const tracking_code = cleanStr(req.body?.tracking_code, 40).toUpperCase();
+  const leader_game_id = cleanStr(req.body?.leader_game_id, 30);
+  const is_family_head = Boolean(req.body?.is_family_head);
+  const family_name = cleanStr(req.body?.family_name, 100);
+  const party_name = cleanStr(req.body?.party_name, 120);
+  const leader_name = cleanStr(req.body?.leader_name, 100);
+  const member_count = Math.floor(Number(req.body?.member_count) || 0);
+  const program = cleanStr(req.body?.program, 2500);
+  const logo_url = req.body?.logo_url ? sanitizeSafeMediaUrl(req.body.logo_url) : '';
+
+  const existing = db.prepare('SELECT * FROM family_parties WHERE id = ?').get(id) as
+    | { id: number; tracking_code: string; leader_game_id: string; status: string }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'الطلب غير موجود.' });
+    return;
+  }
+  if (
+    existing.tracking_code.toUpperCase() !== tracking_code ||
+    existing.leader_game_id !== leader_game_id
+  ) {
+    res.status(403).json({ error: 'رمز التتبع أو رقم Game ID لا يطابق مقدم الطلب الأصلي.' });
+    return;
+  }
+  if (existing.status !== 'rejected') {
+    res.status(400).json({ error: 'يمكن تعديل وإعادة إرسال الطلبات المرفوضة فقط.' });
+    return;
+  }
+  if (!is_family_head || !family_name || !party_name || !program) {
+    res.status(400).json({ error: 'يرجى استيفاء جميع البيانات المطلوبة.' });
+    return;
+  }
+  if (!isEnglishFullName(leader_name)) {
+    res.status(400).json({ error: 'يجب كتابة اسم رئيس العائلة بالإنجليزية فقط.' });
+    return;
+  }
+  if (member_count < 5) {
+    res.status(400).json({ error: 'الحد الأدنى لعدد أعضاء العائلة لتأسيس حزب هو 5 أعضاء.' });
+    return;
+  }
+
+  const dupFamily = db
+    .prepare(
+      "SELECT id FROM family_parties WHERE LOWER(TRIM(family_name)) = LOWER(?) AND id != ? AND status != 'rejected'"
+    )
+    .get(family_name, id);
+  if (dupFamily) {
+    res.status(409).json({ error: 'اسم العائلة مستخدم مسبقاً.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE family_parties
+     SET family_name = ?, party_name = ?, leader_name = ?, member_count = ?, program = ?, logo_url = ?,
+         status = 'pending_king', status_label = 'بانتظار مراجعة الملك', rejection_reason = '', updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(family_name, party_name, leader_name, member_count, program, logo_url, id);
+
+  const updated = db
+    .prepare(
+      `SELECT id, tracking_code, family_name, party_name, leader_name, member_count, program, logo_url,
+              status, status_label, rejection_reason, created_at, updated_at
+       FROM family_parties WHERE id = ?`
+    )
+    .get(id);
+
+  res.json({ party: updated });
 });
 
 // ============================================================================
@@ -482,14 +995,15 @@ app.get('/api/public/market', (_req, res) => {
     .all();
 
   const news = db.prepare('SELECT * FROM market_news ORDER BY id DESC LIMIT 20').all();
+  const todayDate = new Date().toISOString().slice(0, 10);
 
-  res.json({ categories, products, merchants, news });
+  res.json({ categories, products, merchants, news, priceDate: todayDate });
 });
 
 app.post('/api/public/market/requests', (req, res) => {
   const request_kind = cleanStr(req.body?.request_kind, 40);
-  if (!['store_registration', 'price_change', 'violation_report'].includes(request_kind)) {
-    res.status(400).json({ error: 'نوع الطلب غير صالح.' });
+  if (!['store_registration', 'violation_report'].includes(request_kind)) {
+    res.status(400).json({ error: 'تحديد الأسعار حصري لوزارة المالية والاقتصاد؛ يمكن للتجار تسجيل المتاجر أو التبليغ فقط.' });
     return;
   }
   const requester_name = cleanStr(req.body?.requester_name, 100);
@@ -503,6 +1017,10 @@ app.post('/api/public/market/requests', (req, res) => {
     res.status(400).json({ error: 'يرجى استيفاء الاسم ورقم الهوية والتفاصيل.' });
     return;
   }
+  if (!isValidNumericGameId(requester_game_id)) {
+    res.status(400).json({ error: 'رقم الهوية يجب أن يكون رقماً صحيحاً بدون حروف أو بادئات وهمية.' });
+    return;
+  }
 
   const info = db
     .prepare(
@@ -512,6 +1030,130 @@ app.post('/api/public/market/requests', (req, res) => {
     .run(request_kind, requester_name, requester_game_id, store_name, product_name, proposed_price, details);
 
   res.status(201).json({ id: Number(info.lastInsertRowid), ok: true });
+});
+
+app.get('/api/public/census', (_req, res) => {
+  const row = db.prepare('SELECT COUNT(*) as c FROM census_entries').get() as { c: number };
+  res.json({ count: row?.c || 0, approvedOrganizations: APPROVED_CENSUS_ORGANIZATIONS });
+});
+
+app.post('/api/public/census', (req, res) => {
+  const full_name = cleanStr(req.body?.full_name, 100);
+  const game_id = cleanStr(req.body?.game_id, 30);
+  const ageNum = Number(req.body?.age);
+  const is_org_member = req.body?.is_org_member === 'نعم' ? 'نعم' : 'لا';
+  const rawAff = cleanStr(req.body?.affiliation_type, 40);
+  const affiliation_type = ['حكومي', 'إجرامي', 'مدني مستقل'].includes(rawAff) ? rawAff : 'مدني مستقل';
+  const rawOrg = cleanStr(req.body?.organization_name || req.body?.occupation, 120);
+  const organization_name = (APPROVED_CENSUS_ORGANIZATIONS as readonly string[]).includes(rawOrg)
+    ? rawOrg
+    : '';
+
+  if (!full_name || !isEnglishFullName(full_name)) {
+    res.status(400).json({ error: 'يرجى كتابة الاسم الكامل بالإنجليزية بصيغة FirstName LastName مثال: Nasser Nasfar.' });
+    return;
+  }
+  if (!isValidNumericGameId(game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (ID) يجب أن يكون رقماً صحيحاً وحقيقياً داخل اللعبة.' });
+    return;
+  }
+  if (!Number.isInteger(ageNum) || ageNum < 15 || ageNum > 100) {
+    res.status(400).json({ error: 'يرجى إدخال عمر صحيح بين 15 و 100 سنة.' });
+    return;
+  }
+  if (!organization_name) {
+    res.status(400).json({ error: 'يرجى اختيار المنظمة من القائمة المعتمدة فقط.' });
+    return;
+  }
+
+  db.prepare(
+    `INSERT INTO census_entries (full_name, game_id, occupation, age, is_org_member, affiliation_type, organization_name)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(game_id) DO UPDATE SET
+       full_name = excluded.full_name,
+       occupation = excluded.occupation,
+       age = excluded.age,
+       is_org_member = excluded.is_org_member,
+       affiliation_type = excluded.affiliation_type,
+       organization_name = excluded.organization_name`
+  ).run(full_name, game_id, organization_name, ageNum, is_org_member, affiliation_type, organization_name);
+
+  // Sync into citizens table if not currently an active government employee
+  const activeEmp = db
+    .prepare("SELECT id FROM users WHERE game_id = ? AND status = 'active'")
+    .get(game_id);
+  if (!activeEmp) {
+    db.prepare(
+      `INSERT INTO citizens (game_id, full_name, age, is_org_member, affiliation_type, organization_name, status, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'citizen', datetime('now'))
+       ON CONFLICT(game_id) DO UPDATE SET
+         full_name = excluded.full_name,
+         age = excluded.age,
+         is_org_member = excluded.is_org_member,
+         affiliation_type = excluded.affiliation_type,
+         organization_name = excluded.organization_name,
+         updated_at = datetime('now')`
+    ).run(game_id, full_name, ageNum, is_org_member, affiliation_type, organization_name);
+  }
+
+  const row = db.prepare('SELECT COUNT(*) as c FROM census_entries').get() as { c: number };
+  res.status(201).json({ ok: true, count: row?.c || 0 });
+});
+
+app.post('/api/public/citizen-documents', (req, res) => {
+  const citizen_name = cleanStr(req.body?.citizen_name, 100);
+  const citizen_game_id = cleanStr(req.body?.citizen_game_id, 30);
+  const document_type = cleanStr(req.body?.document_type, 100);
+  const target_ministry_name = cleanStr(req.body?.target_ministry_name, 120) || 'السلطة التشريعية - الحكومة';
+  const details = cleanStr(req.body?.details, 1500);
+
+  if (!citizen_name || !isEnglishFullName(citizen_name)) {
+    res.status(400).json({ error: 'يرجى كتابة الاسم بالإنجليزية بصيغة FirstName LastName.' });
+    return;
+  }
+  if (!isValidNumericGameId(citizen_game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (ID) يجب أن يكون رقماً صحيحاً.' });
+    return;
+  }
+  if (!document_type) {
+    res.status(400).json({ error: 'يرجى تحديد نوع الوثيقة المطلوبة.' });
+    return;
+  }
+
+  const tracking_code = makeTrackingCode('DOC');
+  const info = db
+    .prepare(
+      `INSERT INTO citizen_document_requests (tracking_code, citizen_name, citizen_game_id, document_type, target_ministry_name, details)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+    .run(tracking_code, citizen_name, citizen_game_id, document_type, target_ministry_name, details);
+
+  const created = db.prepare('SELECT * FROM citizen_document_requests WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.status(201).json({ request: created });
+});
+
+app.get('/api/public/citizen-documents/track', (req, res) => {
+  const code = cleanStr(req.query.code, 40).toUpperCase();
+  const gameId = cleanStr(req.query.game_id, 30);
+  if (code) {
+    const row = db
+      .prepare('SELECT * FROM citizen_document_requests WHERE UPPER(tracking_code) = ?')
+      .get(code);
+    if (!row) {
+      res.status(404).json({ error: 'لم يتم العثور على طلب وثيقة بهذا الرمز.' });
+      return;
+    }
+    res.json({ request: row });
+    return;
+  }
+  if (gameId && isValidNumericGameId(gameId)) {
+    const rows = db
+      .prepare('SELECT * FROM citizen_document_requests WHERE citizen_game_id = ? ORDER BY id DESC LIMIT 20')
+      .all(gameId);
+    res.json({ requests: rows });
+    return;
+  }
+  res.status(400).json({ error: 'يرجى إدخال رمز التتبع أو رقم الهوية.' });
 });
 
 // ============================================================================
@@ -578,7 +1220,7 @@ app.post('/api/auth/bootstrap-admin', (req, res) => {
   res.status(201).json({ token, user });
 });
 
-app.post('/api/auth/login', (req, res) => {
+app.post('/api/auth/login', async (req, res) => {
   const game_id = cleanStr(req.body?.game_id, 30);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -654,7 +1296,8 @@ app.post('/api/auth/login', (req, res) => {
   }
 
   if (row.status !== 'active') {
-    res.status(403).json({ error: `حالة الحساب الحالية: ${row.status}. تم إيقاف الدخول للبوابات.` });
+    const arStatus = STATUS_AR_MAP[row.status] || row.status;
+    res.status(403).json({ error: `حالة الحساب الحالية: ${arStatus}. تم إيقاف الدخول للبوابات.` });
     return;
   }
 
@@ -824,7 +1467,7 @@ app.post('/api/auth/activate', (req, res) => {
 });
 
 // First-Entry / Pre-Assigned Onboarding Login
-app.post('/api/auth/first-entry', (req, res) => {
+app.post('/api/auth/first-entry', async (req, res) => {
   const full_name = cleanStr(req.body?.full_name, 100);
   const game_id = cleanStr(req.body?.game_id, 30);
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -1008,7 +1651,721 @@ app.post('/api/auth/first-entry', (req, res) => {
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
-  res.json({ user: req.authUser });
+  const user = req.authUser!;
+  res.json({
+    user,
+    specialization: deriveSpecialization(user),
+  });
+});
+
+// ============================================================================
+// HIDDEN /admin PASSCODE GATE (666 ONLY) & GRAPHICAL DATABASE MANAGEMENT APIs
+// ============================================================================
+
+const adminLoginAttempts = new Map<string, { count: number; resetAt: number }>();
+
+app.post('/api/admin/passcode-login', (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const attempt = adminLoginAttempts.get(ip);
+  if (attempt && attempt.resetAt > now && attempt.count >= 12) {
+    res.status(429).json({ error: 'تم تجاوز الحد المسموح لمحاولات الدخول السري. يرجى المحاولة لاحقاً.' });
+    return;
+  }
+
+  const passcode = cleanStr(req.body?.passcode, 40);
+  const expectedPasscode = process.env.ADMIN_PASSCODE?.trim() || '666';
+
+  if (!passcode || !timingSafeStringMatch(passcode, expectedPasscode)) {
+    const nextCount = attempt && attempt.resetAt > now ? attempt.count + 1 : 1;
+    adminLoginAttempts.set(ip, { count: nextCount, resetAt: now + 15 * 60 * 1000 });
+    res.status(401).json({ error: 'رمز الدخول غير صحيح.' });
+    return;
+  }
+
+  adminLoginAttempts.delete(ip);
+  const virtualAdmin: AuthenticatedUser = {
+    id: -1,
+    game_id: 'SYS-ADMIN-PORTAL',
+    full_name: 'Super Admin',
+    role: 'supreme_admin',
+    title: 'القيادة العليا السرية',
+    ministry_id: null,
+    ministry_slug: null,
+    ministry_name: null,
+    rank_level: 30,
+    rank_name: 'Super Admin',
+    status: 'active',
+    training_date: null,
+    admin_notes: '',
+    is_honored: 0,
+    honor_citation: '',
+    is_blacklisted: 0,
+    service_hours: 0,
+    badge_tier: 'نخبة',
+    last_seen_at: new Date().toISOString(),
+    is_preassigned: 1,
+    ministry_verified: 'approved',
+    pending_ministry_id: null,
+    pending_ministry_name: null,
+    first_login_completed: 1,
+  };
+
+  logAudit({
+    actorName: 'Super Admin',
+    actorGameId: 'HIDDEN',
+    actorRole: 'supreme_admin',
+    action: 'دخول سري للوحة Super Admin',
+    target: '/admin',
+  });
+
+  const token = signSessionToken({ uid: -1, gid: 'SYS-ADMIN-PORTAL', role: 'supreme_admin' });
+  res.json({ token, user: virtualAdmin });
+});
+
+app.get('/api/admin/employees', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  let pullSyncResult: { configured: boolean; ok: boolean; syncedCount: number; message: string } | null = null;
+  // Pull from Sheets only when explicitly requested (?sync=1 or ?force_pull=1) to prevent overwriting site master
+  if (getConfiguredAppsScriptUrl() && (req.query.sync === '1' || req.query.force_pull === '1')) {
+    pullSyncResult = await pullEmployeesFromAppsScript();
+  }
+
+  const employees = db
+    .prepare(
+      `SELECT u.id, u.game_id, u.full_name, u.role, u.title, u.ministry_id,
+              m.name AS ministry_name, m.slug AS ministry_slug,
+              u.rank_level, r.rank_name, u.status, u.is_preassigned, u.ministry_verified,
+              u.service_hours, u.badge_tier, u.is_honored, u.is_blacklisted, u.last_seen_at, u.created_at,
+              COALESCE(u.parallel_title, u.title) AS parallel_title,
+              COALESCE(u.approval_status, 'موافق عليه') AS approval_status,
+              COALESCE(u.custom_seal_url, '') AS custom_seal_url,
+              COALESCE(u.custom_signature_url, '') AS custom_signature_url
+       FROM users u
+       LEFT JOIN ministries m ON m.id = u.ministry_id
+       LEFT JOIN gov_ranks r ON r.rank_number = u.rank_level
+       ORDER BY u.rank_level DESC, u.id ASC`
+    )
+    .all() as Array<{
+    id: number;
+    game_id: string;
+    full_name: string;
+    role: AppRole;
+    title: string;
+    ministry_id: number | null;
+    ministry_name: string | null;
+    ministry_slug: string | null;
+    rank_level: number;
+    rank_name: string | null;
+    status: string;
+    is_preassigned: number;
+    ministry_verified: string;
+    service_hours: number;
+    badge_tier: string;
+    is_honored: number;
+    is_blacklisted: number;
+    last_seen_at: string | null;
+    created_at: string;
+    parallel_title: string;
+    approval_status: string;
+    custom_seal_url: string;
+    custom_signature_url: string;
+  }>;
+
+  const ministries = db
+    .prepare(
+      'SELECT id, slug, name, category, leader_title, leader_name, COALESCE(icon_url, \'\') AS icon_url, display_order FROM ministries ORDER BY display_order ASC, id ASC'
+    )
+    .all() as Array<{ id: number; slug: string; name: string; category: string; leader_title: string; leader_name: string; icon_url: string; display_order: number }>;
+
+  const ranks = db
+    .prepare('SELECT rank_number, rank_name FROM gov_ranks ORDER BY rank_number ASC')
+    .all() as Array<{ rank_number: number; rank_name: string }>;
+
+  const countsByMinistry = ministries.map((m) => ({
+    id: m.id,
+    slug: m.slug,
+    name: m.name,
+    count: employees.filter((e) => e.ministry_id === m.id).length,
+  }));
+  const unassignedCount = employees.filter((e) => e.ministry_id === null).length;
+
+  const statusCounts = {
+    active: employees.filter((e) => e.status === 'active').length,
+    inactive: employees.filter((e) => e.status === 'inactive').length,
+    suspended: employees.filter((e) => e.status === 'suspended').length,
+    dismissed: employees.filter((e) => e.status === 'dismissed' || e.status === 'resigned').length,
+  };
+  const docsCountRow = db.prepare('SELECT COUNT(*) as c FROM entity_documents').get() as { c: number };
+  const pendingTransfersRow = db
+    .prepare("SELECT COUNT(*) as c FROM hr_requests WHERE request_type = 'transfer' AND status IN ('pending', 'pending_super_admin')")
+    .get() as { c: number };
+
+  const pendingApprovals = db
+    .prepare(`
+      SELECT p.*, u.full_name, u.game_id, u.rank_level AS current_rank_level, u.title AS current_title,
+             u.parallel_title AS current_parallel_title, u.status AS current_status,
+             m.name AS ministry_name, mu.full_name AS minister_name
+      FROM pending_minister_changes p
+      JOIN users u ON u.id = p.user_id
+      JOIN ministries m ON m.id = p.ministry_id
+      JOIN users mu ON mu.id = p.minister_user_id
+      WHERE p.status = 'pending'
+      ORDER BY p.id DESC
+    `)
+    .all();
+
+  const syncLogs = getRecentSyncLogs(20);
+
+  res.json({
+    employees,
+    ministries,
+    ranks,
+    distribution: {
+      total: employees.length,
+      unassignedCount,
+      byMinistry: countsByMinistry,
+      statusCounts,
+      documentsCount: docsCountRow.c,
+      pendingTransfersCount: pendingTransfersRow.c,
+      pendingApprovalsCount: pendingApprovals.length,
+    },
+    pendingApprovals,
+    syncLogs,
+    appsScriptStatus: getAppsScriptStatus(),
+    pullSyncResult,
+    databaseName: 'GOV-RP-KSA1-DATABASE',
+  });
+});
+
+app.post('/api/admin/employees', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  const full_name = cleanStr(req.body?.full_name, 100);
+  const game_id = cleanStr(req.body?.game_id, 30);
+  const statusInput = normalizeStatusCode(req.body?.status) || 'active';
+
+  if (!full_name || !game_id) {
+    res.status(400).json({ error: 'الاسم الكامل و Game ID مطلوبان.' });
+    return;
+  }
+  if (!isValidNumericGameId(game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (Game ID) يجب أن يكون رقماً صحيحاً بدون حروف أو بادئات وهمية.' });
+    return;
+  }
+  if (!isEnglishFullName(full_name)) {
+    res.status(400).json({
+      error: 'يجب كتابة اسم الموظف بالإنجليزية بصيغة FirstName LastName مثال: Nasser NasFar',
+    });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM users WHERE game_id = ?').get(game_id);
+  if (existing) {
+    res.status(409).json({ error: `يوجد موظف مسجل مسبقاً برقم الهوية (${game_id}).` });
+    return;
+  }
+
+  let ministryId: number | null = null;
+  let ministryName = 'غير محدد (للتوزيع)';
+  if (
+    req.body?.ministry_id !== undefined &&
+    req.body.ministry_id !== null &&
+    req.body.ministry_id !== '' &&
+    req.body.ministry_id !== 'unassigned'
+  ) {
+    const mId = Number(req.body.ministry_id);
+    const minRow = db.prepare('SELECT id, name FROM ministries WHERE id = ?').get(mId) as
+      | { id: number; name: string }
+      | undefined;
+    if (!minRow) {
+      res.status(404).json({ error: 'الوزارة المختارة غير موجودة.' });
+      return;
+    }
+    ministryId = minRow.id;
+    ministryName = minRow.name;
+  }
+
+  const resolved = resolveBidirectionalRankTitle({
+    rankLevel: req.body?.rank_level,
+    title: req.body?.title,
+    syncMode: req.body?.syncMode === 'by_title' ? 'by_title' : 'by_rank',
+  });
+
+  const nextRole = deriveSingleRankRole(resolved.rank_level);
+  const isPre = ministryId ? 1 : 0;
+  const verified = ministryId ? 'approved' : 'unassigned';
+  const badgeTier =
+    resolved.rank_level >= 25 ? 'نخبة' : resolved.rank_level >= 14 ? 'مميز' : resolved.rank_level >= 6 ? 'نشيط' : 'مبتدئ';
+
+  const info = db
+    .prepare(
+      `INSERT INTO users (
+         game_id, full_name, role, title, ministry_id, rank_level,
+         status, badge_tier, is_preassigned, ministry_verified, first_login_completed
+       )
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`
+    )
+    .run(
+      game_id,
+      full_name,
+      nextRole,
+      resolved.title,
+      ministryId,
+      resolved.rank_level,
+      statusInput,
+      badgeTier,
+      isPre,
+      verified
+    );
+
+  const newUserId = Number(info.lastInsertRowid);
+  const syncResult = await pushNewEmployeeToAppsScript(newUserId);
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: req.authUser!.role,
+    action: 'إضافة موظف جديد (/admin)',
+    target: `${full_name} (${game_id})`,
+    newValue: `رتبة ${resolved.rank_level} | ${resolved.title} | ${ministryName} | ${STATUS_AR_MAP[statusInput] || statusInput}`,
+  });
+
+  res.status(201).json({
+    user: getUserById(newUserId),
+    syncResult,
+  });
+});
+
+app.get('/api/admin/employees/:id/history', requireAuth, requireRoles(['supreme_admin']), (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'معرف الموظف غير صالح.' });
+    return;
+  }
+
+  const employee = getUserById(id);
+  if (!employee) {
+    res.status(404).json({ error: 'الموظف غير موجود.' });
+    return;
+  }
+
+  const gidPattern = `%(${employee.game_id})%`;
+  const namePattern = `%${employee.full_name}%`;
+
+  const auditLogs = db
+    .prepare(
+      `SELECT id, actor_name, actor_role, action, target, old_value, new_value, reason, created_at
+       FROM audit_logs
+       WHERE actor_game_id = ? OR target LIKE ? OR target LIKE ?
+       ORDER BY id DESC
+       LIMIT 80`
+    )
+    .all(employee.game_id, gidPattern, namePattern);
+
+  const hrHistory = db
+    .prepare(
+      `SELECT r.id, r.request_type, r.target_rank, r.target_title, r.reason, r.status,
+              r.minister_status, r.super_admin_status, r.reviewer_note, r.created_at, r.reviewed_at,
+              tm.name AS target_ministry_name
+       FROM hr_requests r
+       LEFT JOIN ministries tm ON tm.id = r.target_ministry_id
+       WHERE r.user_id = ?
+       ORDER BY r.id DESC
+       LIMIT 30`
+    )
+    .all(id);
+
+  const verifications = db
+    .prepare(
+      `SELECT v.id, v.relationship_type, v.status, v.reviewer_note, v.created_at, v.reviewed_at,
+              m.name AS requested_ministry_name
+       FROM ministry_verification_requests v
+       JOIN ministries m ON m.id = v.requested_ministry_id
+       WHERE v.user_id = ?
+       ORDER BY v.id DESC
+       LIMIT 20`
+    )
+    .all(id);
+
+  res.json({ employee, auditLogs, hrHistory, verifications });
+});
+
+app.patch('/api/admin/employees/:id', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    | {
+        id: number;
+        game_id: string;
+        full_name: string;
+        role: AppRole;
+        title: string;
+        ministry_id: number | null;
+        rank_level: number;
+        status: string;
+        is_preassigned: number;
+        ministry_verified: string;
+        pending_ministry_id: number | null;
+        failed_attempts: number;
+        locked_until: string | null;
+        parallel_title?: string | null;
+        approval_status?: string | null;
+      }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'الموظف غير موجود.' });
+    return;
+  }
+
+  let nextStatus = existing.status;
+  if (req.body?.status !== undefined) {
+    const normalized = normalizeStatusCode(req.body.status);
+    if (!normalized) {
+      res.status(400).json({ error: 'الحالة غير صالحة (المتاح: نشيط، غير نشيط، موقوف، مفصول).' });
+      return;
+    }
+    nextStatus = normalized;
+  }
+
+  if (
+    nextStatus !== 'active' &&
+    (existing.id === req.authUser!.id ||
+      existing.game_id === req.authUser!.game_id ||
+      existing.role === 'supreme_admin')
+  ) {
+    res.status(400).json({ error: 'لا يمكنك تعطيل حسابك' });
+    return;
+  }
+
+  let nextMinistryId = existing.ministry_id;
+  let nextMinistryName: string | null = null;
+  if (req.body?.ministry_id !== undefined) {
+    if (req.body.ministry_id === null || req.body.ministry_id === '' || req.body.ministry_id === 'unassigned') {
+      nextMinistryId = null;
+    } else {
+      const mId = Number(req.body.ministry_id);
+      const minRow = db.prepare('SELECT id, name FROM ministries WHERE id = ?').get(mId) as
+        | { id: number; name: string }
+        | undefined;
+      if (!minRow) {
+        res.status(404).json({ error: 'الوزارة المختارة غير موجودة.' });
+        return;
+      }
+      nextMinistryId = minRow.id;
+      nextMinistryName = minRow.name;
+    }
+  } else if (existing.ministry_id) {
+    const minRow = db.prepare('SELECT name FROM ministries WHERE id = ?').get(existing.ministry_id) as
+      | { name: string }
+      | undefined;
+    nextMinistryName = minRow?.name || null;
+  }
+
+  const syncMode =
+    req.body?.syncMode === 'by_title' || req.body?.syncMode === 'by_rank'
+      ? req.body.syncMode
+      : 'auto';
+
+  const hasRankOrTitleChange = req.body?.rank_level !== undefined || req.body?.title !== undefined;
+  const resolved = hasRankOrTitleChange
+    ? resolveBidirectionalRankTitle({
+        rankLevel: req.body?.rank_level,
+        title: req.body?.title,
+        syncMode,
+        currentRankLevel: existing.rank_level,
+        currentTitle: existing.title,
+      })
+    : {
+        rank_level: existing.rank_level,
+        rank_name: existing.title,
+        title: existing.title,
+      };
+
+  const finalTitle =
+    existing.game_id === '311302' && resolved.rank_level === 26 ? 'وسيط المملكة' : resolved.title;
+
+  // Strict Single-Rank Dynamic Permissions: replace previous role completely based on current rank
+  const nextRole = deriveSingleRankRole(resolved.rank_level, {
+    preserveSpecialRole:
+      existing.role === 'supreme_admin' || existing.role === 'admin_game' || existing.role === 'merchant'
+        ? existing.role
+        : undefined,
+  });
+
+  const nextVerified = nextMinistryId ? 'approved' : 'unassigned';
+  const nextPreassigned = nextMinistryId ? 1 : 0;
+  const unlock = Boolean(req.body?.unlock);
+
+  const nextParallelTitle =
+    req.body?.parallel_title !== undefined
+      ? cleanStr(req.body.parallel_title, 120)
+      : existing.parallel_title || finalTitle;
+
+  const nextApprovalStatus =
+    req.body?.approval_status !== undefined
+      ? cleanStr(req.body.approval_status, 50) || 'موافق عليه'
+      : existing.approval_status || 'موافق عليه';
+
+  db.prepare(
+    `UPDATE users
+     SET status = ?,
+         ministry_id = ?,
+         rank_level = ?,
+         title = ?,
+         role = ?,
+         ministry_verified = ?,
+         is_preassigned = ?,
+         parallel_title = ?,
+         approval_status = ?,
+         pending_ministry_id = NULL,
+         failed_attempts = CASE WHEN ? = 1 THEN 0 ELSE failed_attempts END,
+         locked_until = CASE WHEN ? = 1 THEN NULL ELSE locked_until END
+     WHERE id = ?`
+  ).run(
+    nextStatus,
+    nextMinistryId,
+    resolved.rank_level,
+    finalTitle,
+    nextRole,
+    nextVerified,
+    nextPreassigned,
+    nextParallelTitle,
+    nextApprovalStatus,
+    unlock ? 1 : 0,
+    unlock ? 1 : 0,
+    id
+  );
+
+  // Sync Ministry Leader if appointed as Minister (Rank 26)
+  if (resolved.rank_level === 26 && nextMinistryId) {
+    db.prepare('UPDATE ministries SET leader_name = ?, leader_title = ? WHERE id = ?').run(
+      existing.full_name,
+      nextParallelTitle || finalTitle,
+      nextMinistryId
+    );
+  }
+
+  // Archive transitions between active employee and citizen without deleting IDs
+  if (existing.status === 'active' && nextStatus !== 'active') {
+    recordEmployeeArchiveAndSyncCitizen({
+      gameId: existing.game_id,
+      fullName: existing.full_name,
+      actionType: nextStatus === 'resigned' ? 'resigned' : nextStatus === 'dismissed' ? 'dismissed' : 'departed',
+      ministryId: existing.ministry_id,
+      ministryName: nextMinistryName || '',
+      rankLevel: resolved.rank_level,
+      title: finalTitle,
+      reason: `تغيير الحالة الإدارية إلى ${STATUS_AR_MAP[nextStatus] || nextStatus}`,
+      recordedBy: req.authUser!.full_name,
+      moveToCitizen: true,
+    });
+  } else if (existing.status !== 'active' && nextStatus === 'active') {
+    recordEmployeeArchiveAndSyncCitizen({
+      gameId: existing.game_id,
+      fullName: existing.full_name,
+      actionType: 'returned',
+      ministryId: nextMinistryId,
+      ministryName: nextMinistryName || '',
+      rankLevel: resolved.rank_level,
+      title: finalTitle,
+      reason: 'عودة الموظف للخدمة النشطة',
+      recordedBy: req.authUser!.full_name,
+      moveToEmployee: true,
+    });
+  }
+
+  const changeHint: AppsScriptChangeHint =
+    req.body?.status !== undefined && !hasRankOrTitleChange && req.body?.ministry_id === undefined && req.body?.parallel_title === undefined
+      ? { field: 'الحالة', value: STATUS_AR_MAP[nextStatus] || nextStatus }
+      : req.body?.ministry_id !== undefined && !hasRankOrTitleChange && req.body?.status === undefined
+      ? { field: 'الوزارة', value: nextMinistryName || 'غير محدد (للتوزيع)' }
+      : req.body?.parallel_title !== undefined && !hasRankOrTitleChange
+      ? { field: 'الصفة الموازية', value: nextParallelTitle }
+      : hasRankOrTitleChange
+      ? {
+          field: 'الرتبة',
+          value: resolved.rank_level,
+          fields: {
+            'الرتبة': resolved.rank_level,
+            'المسمى الوظيفي': finalTitle,
+            'الصفة الأصلية': finalTitle,
+            'الصفة الموازية': nextParallelTitle,
+          },
+        }
+      : { field: 'full_update', value: STATUS_AR_MAP[nextStatus] || nextStatus };
+
+  const syncResult = await pushEmployeeToAppsScript(id, changeHint, req.authUser!.full_name);
+
+  if (resolved.rank_level !== existing.rank_level || nextMinistryId !== existing.ministry_id) {
+    createNotification(
+      id,
+      'تحديث التعيين والصلاحيات الإدارية',
+      `تم تحديث ملفك الإداري: الرتبة (${resolved.rank_level}) — ${finalTitle} (${nextParallelTitle})، الحالة: ${STATUS_AR_MAP[nextStatus] || nextStatus}.`
+    );
+  }
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: req.authUser!.role,
+    action: 'تحديث مباشر للموظف (/admin)',
+    target: `${existing.full_name} (${existing.game_id})`,
+    oldValue: `رتبة ${existing.rank_level} | ${existing.title} | ${STATUS_AR_MAP[existing.status] || existing.status}`,
+    newValue: `رتبة ${resolved.rank_level} | ${finalTitle} (${nextParallelTitle}) | ${STATUS_AR_MAP[nextStatus] || nextStatus}`,
+  });
+
+  res.json({ user: getUserById(id), syncResult });
+});
+
+// Sync All Employees to Google Sheets (action=sync_all)
+app.post('/api/admin/apps-script/sync-all', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  const result = await syncAllEmployeesToAppsScript(req.authUser?.full_name || 'Super Admin');
+  res.json(result);
+});
+
+// Get Sync Audit Logs (Last 20 operations)
+app.get('/api/admin/sync-logs', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
+  res.json({ logs: getRecentSyncLogs(20) });
+});
+
+// Get Pending Minister Changes for Super Admin Approval
+app.get('/api/admin/pending-approvals', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
+  const rows = db
+    .prepare(`
+      SELECT p.*, u.full_name, u.game_id, u.rank_level AS current_rank_level, u.title AS current_title,
+             u.parallel_title AS current_parallel_title, u.status AS current_status,
+             m.name AS ministry_name, mu.full_name AS minister_name
+      FROM pending_minister_changes p
+      JOIN users u ON u.id = p.user_id
+      JOIN ministries m ON m.id = p.ministry_id
+      JOIN users mu ON mu.id = p.minister_user_id
+      WHERE p.status = 'pending'
+      ORDER BY p.id DESC
+    `)
+    .all();
+  res.json({ pendingApprovals: rows });
+});
+
+// Super Admin Decides on Pending Minister Change
+app.post('/api/admin/pending-approvals/:id/decide', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const decision = req.body?.decision === 'approved' ? 'approved' : 'rejected';
+  const note = cleanStr(req.body?.note, 400);
+
+  const item = db.prepare('SELECT * FROM pending_minister_changes WHERE id = ?').get(id) as {
+    id: number;
+    user_id: number;
+    minister_user_id: number;
+    ministry_id: number;
+    proposed_rank: number | null;
+    proposed_title: string | null;
+    proposed_parallel_title: string | null;
+    proposed_status: string | null;
+    status: string;
+  } | undefined;
+
+  if (!item || item.status !== 'pending') {
+    res.status(404).json({ error: 'الطلب غير موجود أو تمت معالجته مسبقاً.' });
+    return;
+  }
+
+  if (decision === 'rejected') {
+    db.prepare("UPDATE pending_minister_changes SET status = 'rejected', super_admin_note = ?, reviewed_at = datetime('now') WHERE id = ?").run(note, id);
+    logAudit({
+      actorName: req.authUser!.full_name,
+      actorGameId: 'HIDDEN',
+      actorRole: 'supreme_admin',
+      action: 'رفض طلب تعديل وزاري',
+      target: `طلب #${id}`,
+      reason: note,
+    });
+    res.json({ ok: true, message: 'تم رفض التعديل الوزاري دون تغيير بيانات الموظف.' });
+    return;
+  }
+
+  // Approved: apply change to users table
+  db.prepare(`
+    UPDATE users
+    SET rank_level = COALESCE(?, rank_level),
+        title = COALESCE(?, title),
+        parallel_title = COALESCE(?, parallel_title),
+        status = COALESCE(?, status),
+        ministry_id = COALESCE(?, ministry_id),
+        approval_status = 'موافق عليه'
+    WHERE id = ?`
+  ).run(
+    item.proposed_rank,
+    item.proposed_title,
+    item.proposed_parallel_title,
+    item.proposed_status,
+    item.ministry_id,
+    item.user_id
+  );
+
+  db.prepare("UPDATE pending_minister_changes SET status = 'approved', super_admin_note = ?, reviewed_at = datetime('now') WHERE id = ?").run(note, id);
+
+  const syncResult = await pushEmployeeToAppsScript(item.user_id, { field: 'full_update' }, req.authUser?.full_name);
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: 'supreme_admin',
+    action: 'موافقة Super Admin على تعديل وزاري',
+    target: `الموظف #${item.user_id}`,
+    newValue: `رتبة ${item.proposed_rank || '—'} · ${item.proposed_title || '—'} · ${item.proposed_parallel_title || '—'}`,
+  });
+
+  res.json({ ok: true, message: 'تمت الموافقة وتطبيق التعديل في الموقع والمزامنة مع Sheets بنجاح.', syncResult });
+});
+
+app.get('/api/admin/apps-script', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
+  res.json({
+    ...getAppsScriptStatus(),
+    hasStoredUrl: Boolean(getConfiguredAppsScriptUrl()),
+    databaseName: 'GOV-RP-KSA1-DATABASE',
+  });
+});
+
+app.put('/api/admin/apps-script', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
+  const rawUrl = cleanStr(req.body?.apps_script_url, 600);
+  if (rawUrl) {
+    const validated = validateAppsScriptUrl(rawUrl);
+    if (!validated) {
+      res.status(400).json({
+        error: 'الرابط غير صالح. يجب أن يكون رابط نشر Google Apps Script بصيغة https://script.google.com/...',
+      });
+      return;
+    }
+    setSetting('apps_script_url', validated);
+  } else if (req.body?.apps_script_url === '') {
+    setSetting('apps_script_url', '');
+  }
+
+  if (typeof req.body?.apps_script_key === 'string') {
+    setSetting('apps_script_key', cleanStr(req.body.apps_script_key, 200));
+  }
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: req.authUser!.role,
+    action: 'تحديث إعدادات Apps Script API',
+    target: 'GOV-RP-KSA1-DATABASE',
+  });
+
+  res.json({ ok: true, status: getAppsScriptStatus() });
+});
+
+app.post('/api/admin/apps-script/sync', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
+  const result = await pullEmployeesFromAppsScript();
+  if (result.ok) {
+    logAudit({
+      actorName: req.authUser!.full_name,
+      actorGameId: 'HIDDEN',
+      actorRole: req.authUser!.role,
+      action: 'مزامنة وسحب قاعدة GOV-RP-KSA1-DATABASE',
+      target: `${result.syncedCount} موظف`,
+    });
+  }
+  res.json({ ...result, status: getAppsScriptStatus() });
 });
 
 // ============================================================================
@@ -1027,8 +2384,10 @@ function canApproveMinistryVerification(
   reqRow: { requested_ministry_id: number; relationship_type: string; approver_scope: string }
 ): boolean {
   if (actor.rank_level === 25 && actor.role !== 'supreme_admin') return false;
+  // King Advisor (rank 29) is strictly advisory and NEVER modifies employee assignments
+  if (actor.rank_level === 29 && actor.role !== 'supreme_admin') return false;
   if (actor.role === 'supreme_admin') return true;
-  if (actor.rank_level === 30 || actor.rank_level === 29 || actor.rank_level === 28 || actor.rank_level === 27) return true;
+  if (actor.rank_level === 30 || actor.rank_level === 28 || actor.rank_level === 27) return true;
   if (actor.ministry_slug === 'ombudsman' && actor.ministry_verified === 'approved') return true;
   if (
     actor.role === 'minister' &&
@@ -1139,7 +2498,7 @@ app.post('/api/portal/select-ministry', requireAuth, (req: AuthedRequest, res) =
 
 app.get('/api/portal/ministry-verifications', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  if (user.rank_level === 25 && user.role !== 'supreme_admin') {
+  if ((user.rank_level === 25 || user.rank_level === 29) && user.role !== 'supreme_admin') {
     res.json({ requests: [] });
     return;
   }
@@ -1148,7 +2507,6 @@ app.get('/api/portal/ministry-verifications', requireAuth, (req: AuthedRequest, 
     user.role === 'supreme_admin' ||
     user.role === 'admin_game' ||
     user.rank_level === 30 ||
-    user.rank_level === 29 ||
     user.rank_level === 28 ||
     user.rank_level === 27 ||
     (user.ministry_slug === 'ombudsman' && user.ministry_verified === 'approved');
@@ -1193,10 +2551,14 @@ app.get('/api/portal/ministry-verifications', requireAuth, (req: AuthedRequest, 
   res.status(403).json({ error: 'ليست لديك صلاحية مراجعة طلبات التحقق من الوزارات.' });
 });
 
-app.patch('/api/portal/ministry-verifications/:id', requireAuth, (req: AuthedRequest, res) => {
+app.patch('/api/portal/ministry-verifications/:id', requireAuth, async (req: AuthedRequest, res) => {
   const actor = req.authUser!;
   if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
     res.status(403).json({ error: 'نائب الوزير لا يملك صلاحية اعتماد أو رفض ارتباط الموظفين بالوزارات.' });
+    return;
+  }
+  if (actor.rank_level === 29 && actor.role !== 'supreme_admin') {
+    res.status(403).json({ error: 'ديوان مستشار الملك استشاري فقط ولا يملك صلاحية تعديل شؤون الموظفين.' });
     return;
   }
 
@@ -1245,18 +2607,18 @@ app.patch('/api/portal/ministry-verifications/:id', requireAuth, (req: AuthedReq
   const tx = db.transaction(() => {
     db.prepare(
       "UPDATE ministry_verification_requests SET status = ?, reviewer_id = ?, reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
-    ).run(decision, actor.id, reviewer_note, id);
+    ).run(decision, safeActorId(actor.id), reviewer_note, id);
 
     if (decision === 'approved') {
-      const nextRole: AppRole =
-        reqRow.target_role === 'supreme_admin'
-          ? 'supreme_admin'
-          : reqRow.rank_level >= 25
-          ? 'minister'
-          : reqRow.target_role;
+      const nextRole = deriveSingleRankRole(reqRow.rank_level, {
+        preserveSpecialRole:
+          reqRow.target_role === 'supreme_admin' || reqRow.target_role === 'admin_game'
+            ? reqRow.target_role
+            : undefined,
+      });
       db.prepare(
         `UPDATE users
-         SET ministry_id = ?, pending_ministry_id = NULL, ministry_verified = 'approved', role = ?
+         SET ministry_id = ?, pending_ministry_id = NULL, ministry_verified = 'approved', is_preassigned = 1, role = ?
          WHERE id = ?`
       ).run(reqRow.requested_ministry_id, nextRole, reqRow.user_id);
 
@@ -1278,6 +2640,10 @@ app.patch('/api/portal/ministry-verifications/:id', requireAuth, (req: AuthedReq
     }
   });
   tx();
+
+  if (decision === 'approved') {
+    await pushEmployeeToAppsScript(reqRow.user_id);
+  }
 
   logAudit({
     actorName: actor.full_name,
@@ -1393,7 +2759,7 @@ app.post('/api/portal/notifications/read-all', requireAuth, (req: AuthedRequest,
 app.get('/api/portal/circulars', requireAuth, (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const rows =
-    user.role === 'supreme_admin' || user.role === 'admin_game'
+    user.role === 'supreme_admin' || user.role === 'admin_game' || user.rank_level === 30
       ? db
           .prepare(
             `SELECT c.*, m.name AS ministry_name
@@ -1402,17 +2768,662 @@ app.get('/api/portal/circulars', requireAuth, (req: AuthedRequest, res) => {
              ORDER BY c.id DESC`
           )
           .all()
+      : user.ministry_id
+      ? db
+          .prepare(
+            `SELECT c.*, m.name AS ministry_name
+             FROM circulars c
+             LEFT JOIN ministries m ON m.id = c.ministry_id
+             WHERE c.ministry_id = ? OR c.ministry_id IS NULL
+             ORDER BY c.id DESC`
+          )
+          .all(user.ministry_id)
       : db
           .prepare(
             `SELECT c.*, m.name AS ministry_name
              FROM circulars c
              LEFT JOIN ministries m ON m.id = c.ministry_id
-             WHERE c.ministry_id IS NULL OR c.ministry_id = ?
+             WHERE c.ministry_id IS NULL
              ORDER BY c.id DESC`
           )
-          .all(user.ministry_id ?? -1);
+          .all();
 
   res.json({ circulars: rows });
+});
+
+// ============================================================================
+// ENTITY PRIVATE WORKSPACE, ROLE SPECIALIZATION & SCOPED DOCUMENTS VAULT
+// ============================================================================
+
+app.get('/api/portal/my-entity-workspace', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const specialization = deriveSpecialization(user);
+
+  const ministry = user.ministry_id
+    ? db
+        .prepare(
+          'SELECT id, slug, name, category, leader_title, leader_name, COALESCE(icon_url, \'\') AS icon_url, description, display_order FROM ministries WHERE id = ?'
+        )
+        .get(user.ministry_id)
+    : null;
+
+  // Strictly only colleagues inside the same entity (NEVER expose another entity, NEVER expose King Game ID)
+  const entityColleagues = user.ministry_id
+    ? db
+        .prepare(
+          `SELECT u.id, u.full_name, u.title, u.rank_level, r.rank_name, u.status, u.badge_tier
+           FROM users u
+           LEFT JOIN gov_ranks r ON r.rank_number = u.rank_level
+           WHERE u.ministry_id = ? AND u.status = 'active' AND u.ministry_verified = 'approved'
+           ORDER BY u.rank_level DESC, u.id ASC`
+        )
+        .all(user.ministry_id)
+    : [];
+
+  const records =
+    specialization.key === 'suspended'
+      ? []
+      : user.ministry_id
+      ? db
+          .prepare(
+            `SELECT r.*, m.name AS ministry_name
+             FROM specialization_records r
+             LEFT JOIN ministries m ON m.id = r.ministry_id
+             WHERE r.ministry_id = ? AND r.specialization_key = ?
+             ORDER BY r.id DESC
+             LIMIT 100`
+          )
+          .all(user.ministry_id, specialization.key)
+      : db
+          .prepare(
+            `SELECT r.*, m.name AS ministry_name
+             FROM specialization_records r
+             LEFT JOIN ministries m ON m.id = r.ministry_id
+             WHERE r.ministry_id IS NULL AND r.specialization_key = ? AND (r.created_by_user_id = ? OR r.assigned_user_id = ?)
+             ORDER BY r.id DESC
+             LIMIT 100`
+          )
+          .all(specialization.key, user.id, user.id);
+
+  // Law student study curriculum (published approved laws only) + Internal Gov/Org Decisions
+  const approvedLaws =
+    specialization.key === 'law_student' || specialization.key === 'law_justice' || specialization.key === 'parliament'
+      ? db
+          .prepare(
+            "SELECT id, code_number, title, category, version, summary, content, review_stage, published_at FROM laws WHERE review_stage IN ('رسمي - منشور في الجريدة', 'مصادق عليه') ORDER BY id ASC"
+          )
+          .all()
+      : [];
+
+  const internalLaws = db
+    .prepare(
+      `SELECT id, code_number, title, category, version, summary, content,
+              'داخلي - يطبق بين الحكومة والمنظمات' AS review_stage,
+              is_internal_applied, internal_applied_by, internal_applied_at, published_at
+       FROM laws
+       WHERE is_internal_applied = 1 AND review_stage NOT IN ('رسمي - منشور في الجريدة', 'مصادق عليه')
+       ORDER BY id DESC`
+    )
+    .all();
+
+  res.json({
+    specialization,
+    ministry,
+    entityColleagues,
+    records,
+    approvedLaws,
+    internalLaws,
+  });
+});
+
+app.get('/api/portal/specialization-records', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const spec = deriveSpecialization(user);
+  if (spec.key === 'suspended') {
+    res.status(403).json({ error: 'حسابك موقوف إدارياً ولا يمكنك الوصول إلى سجلات الاختصاص.' });
+    return;
+  }
+
+  const requestedMinId = req.query.ministry_id ? Number(req.query.ministry_id) : user.ministry_id;
+  const requestedSpecKey = cleanStr(req.query.specialization_key, 40) || spec.key;
+
+  if (user.role !== 'supreme_admin' && !isOversightMonitor(user)) {
+    if (requestedMinId && user.ministry_id && requestedMinId !== user.ministry_id) {
+      res.status(403).json({ error: 'لا يمكنك الاطلاع على ملفات جهة أخرى.' });
+      return;
+    }
+    if (requestedSpecKey !== spec.key && !(user.role === 'minister' && user.ministry_id)) {
+      res.status(403).json({ error: 'هذا القسم لا يطابق اختصاص رتبتك الحالية.' });
+      return;
+    }
+  }
+
+  const targetMinId =
+    user.role === 'supreme_admin' || isOversightMonitor(user) ? requestedMinId : user.ministry_id;
+  const rows = targetMinId
+    ? db
+        .prepare(
+          `SELECT * FROM specialization_records
+           WHERE ministry_id = ? AND specialization_key = ?
+           ORDER BY id DESC LIMIT 120`
+        )
+        .all(targetMinId, requestedSpecKey)
+    : db
+        .prepare(
+          `SELECT * FROM specialization_records
+           WHERE ministry_id IS NULL AND specialization_key = ? AND created_by_user_id = ?
+           ORDER BY id DESC LIMIT 120`
+        )
+        .all(requestedSpecKey, user.id);
+
+  res.json({ records: rows, specialization: spec });
+});
+
+app.post('/api/portal/specialization-records', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const spec = deriveSpecialization(user);
+
+  if (!spec.canManageRecords || spec.key === 'suspended') {
+    res.status(403).json({ error: 'رتبتك أو وضعك الإداري الحالي لا يسمح بإنشاء ملفات في هذا الاختصاص.' });
+    return;
+  }
+
+  const title = cleanStr(req.body?.title, 180);
+  const details = cleanStr(req.body?.details, 2000);
+  const media_url = sanitizeSafeMediaUrl(req.body?.media_url);
+  const section_name = cleanStr(req.body?.section_name, 80);
+  const meta_json = cleanStr(req.body?.meta_json, 1000) || '{}';
+  const priority = ['عادي', 'مهم', 'عاجل'].includes(String(req.body?.priority))
+    ? String(req.body.priority)
+    : 'عادي';
+
+  if (!title || !details) {
+    res.status(400).json({ error: 'يرجى إدخال عنوان الملف وتفاصيله.' });
+    return;
+  }
+
+  // Strictly enforce target specialization & ministry isolation
+  const requestedSpec = cleanStr(req.body?.specialization_key, 40) || spec.key;
+  if (user.role !== 'supreme_admin' && requestedSpec !== spec.key) {
+    const isEntityLeader = (user.role === 'minister' || user.rank_level === 25) && Boolean(user.ministry_id);
+    if (!isEntityLeader) {
+      res.status(403).json({ error: 'لا يمكنك إنشاء سجل خارج اختصاص رتبتك الحالية.' });
+      return;
+    }
+  }
+
+  const targetMinistryId =
+    user.role === 'supreme_admin' && req.body?.ministry_id ? Number(req.body.ministry_id) : user.ministry_id;
+
+  if (
+    user.role !== 'supreme_admin' &&
+    req.body?.ministry_id !== undefined &&
+    Number(req.body.ministry_id) !== user.ministry_id
+  ) {
+    res.status(403).json({ error: 'لا يمكنك إضافة سجلات لجهة أخرى.' });
+    return;
+  }
+
+  const minRow = targetMinistryId
+    ? (db.prepare('SELECT slug FROM ministries WHERE id = ?').get(targetMinistryId) as { slug: string } | undefined)
+    : undefined;
+  const meta = getEntityDocMeta(minRow?.slug || user.ministry_slug);
+  const refCode = `${meta.code}-${crypto.randomInt(1000, 9999)}`;
+
+  const info = db
+    .prepare(
+      `INSERT INTO specialization_records
+         (ministry_id, specialization_key, section_name, meta_json, record_type, reference_code, title, details, status, priority, media_url, created_by_user_id, created_by_name)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)`
+    )
+    .run(
+      targetMinistryId ?? null,
+      requestedSpec,
+      section_name,
+      meta_json,
+      spec.recordType,
+      refCode,
+      title,
+      details,
+      priority,
+      media_url,
+      safeActorId(user.id),
+      user.full_name
+    );
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: `إضافة ${spec.recordLabel}${section_name ? ` (${section_name})` : ''}`,
+    target: `${refCode} — ${title}`,
+    newValue: requestedSpec,
+  });
+
+  const created = db.prepare('SELECT * FROM specialization_records WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.status(201).json({ record: created });
+});
+
+app.patch('/api/portal/specialization-records/:id', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const spec = deriveSpecialization(user);
+  if (!spec.canManageRecords || spec.key === 'suspended') {
+    res.status(403).json({ error: 'لا تملك صلاحية تعديل هذه الملفات في وضعك الحالي.' });
+    return;
+  }
+
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM specialization_records WHERE id = ?').get(id) as
+    | {
+        id: number;
+        ministry_id: number | null;
+        specialization_key: string;
+        created_by_user_id: number | null;
+      }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'الملف غير موجود.' });
+    return;
+  }
+
+  if (user.role !== 'supreme_admin') {
+    if (existing.ministry_id !== user.ministry_id) {
+      res.status(403).json({ error: 'لا يمكنك تعديل ملفات جهة أخرى.' });
+      return;
+    }
+    if (existing.specialization_key !== spec.key && user.role !== 'minister' && user.rank_level !== 25) {
+      res.status(403).json({ error: 'لا يمكنك تعديل ملف لا يتبع اختصاص رتبتك الحالية.' });
+      return;
+    }
+  }
+
+  const nextStatus = cleanStr(req.body?.status, 30);
+  if (!['open', 'in_progress', 'completed', 'archived'].includes(nextStatus)) {
+    res.status(400).json({ error: 'الحالة غير صالحة.' });
+    return;
+  }
+
+  db.prepare("UPDATE specialization_records SET status = ?, updated_at = datetime('now') WHERE id = ?").run(
+    nextStatus,
+    id
+  );
+  const updated = db.prepare('SELECT * FROM specialization_records WHERE id = ?').get(id);
+  res.json({ record: updated });
+});
+
+app.delete('/api/portal/specialization-records/:id', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT id, ministry_id, created_by_user_id FROM specialization_records WHERE id = ?').get(id) as
+    | { id: number; ministry_id: number | null; created_by_user_id: number | null }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'الملف غير موجود.' });
+    return;
+  }
+  const canDelete =
+    user.role === 'supreme_admin' ||
+    ((user.role === 'minister' || user.rank_level === 25) && existing.ministry_id === user.ministry_id) ||
+    existing.created_by_user_id === user.id;
+  if (!canDelete) {
+    res.status(403).json({ error: 'لا يمكنك حذف هذا السجل.' });
+    return;
+  }
+  db.prepare('DELETE FROM specialization_records WHERE id = ?').run(id);
+  res.json({ ok: true });
+});
+
+function canUserSeeDocument(
+  user: AuthenticatedUser,
+  doc: { ministry_id: number | null; specialization_scope: string; uploaded_by_user_id: number | null }
+): boolean {
+  if (user.role === 'supreme_admin') return true;
+  if (user.status !== 'active' || user.rank_level === 2) return false;
+  if (user.rank_level === 30 && user.ministry_verified === 'approved') return true;
+
+  if (user.ministry_verified !== 'approved' || !user.ministry_id) return false;
+  if (doc.ministry_id !== user.ministry_id) return false;
+
+  if (user.role === 'minister') return true;
+  const spec = deriveSpecialization(user);
+  return (
+    doc.specialization_scope === 'all' ||
+    doc.specialization_scope === spec.key ||
+    doc.uploaded_by_user_id === user.id
+  );
+}
+
+app.get('/api/documents', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (user.status !== 'active' || user.rank_level === 2) {
+    res.status(403).json({ error: 'حسابك موقوف إدارياً.' });
+    return;
+  }
+
+  const allDocs = db
+    .prepare(
+      `SELECT id, serial_number, ministry_id, entity_code, entity_name, specialization_scope,
+              title, doc_type, notes, filename, mime_type, file_size,
+              uploaded_by_user_id, uploaded_by_name, drive_folder, drive_sync_status, created_at
+       FROM entity_documents
+       ORDER BY id DESC`
+    )
+    .all() as Array<{
+    id: number;
+    serial_number: string;
+    ministry_id: number | null;
+    entity_code: string;
+    entity_name: string;
+    specialization_scope: string;
+    title: string;
+    doc_type: string;
+    notes: string;
+    filename: string;
+    mime_type: string;
+    file_size: number;
+    uploaded_by_user_id: number | null;
+    uploaded_by_name: string;
+    drive_folder: string;
+    drive_sync_status: string;
+    created_at: string;
+  }>;
+
+  const filterMinId = req.query.ministry_id ? Number(req.query.ministry_id) : null;
+  const visible = allDocs.filter((doc) => {
+    if (!canUserSeeDocument(user, doc)) return false;
+    if (filterMinId && doc.ministry_id !== filterMinId) return false;
+    return true;
+  });
+
+  res.json({
+    documents: visible,
+    specialization: deriveSpecialization(user),
+  });
+});
+
+app.post('/api/documents', requireAuth, requireVerifiedMinistry, async (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const spec = deriveSpecialization(user);
+
+  const canUpload =
+    user.role === 'supreme_admin' ||
+    (user.ministry_verified === 'approved' &&
+      user.status === 'active' &&
+      user.rank_level !== 2 &&
+      ((user.role === 'minister' && user.rank_level !== 25) || spec.canUploadDocs));
+
+  if (!canUpload) {
+    res.status(403).json({ error: 'صلاحيتك الحالية لا تسمح برفع مستندات جهوية.' });
+    return;
+  }
+
+  let targetMinistryId: number | null = user.ministry_id;
+  if (user.role === 'supreme_admin') {
+    targetMinistryId =
+      req.body?.ministry_id !== undefined && req.body.ministry_id !== null && req.body.ministry_id !== ''
+        ? Number(req.body.ministry_id)
+        : null;
+  } else if (
+    req.body?.ministry_id !== undefined &&
+    req.body.ministry_id !== null &&
+    Number(req.body.ministry_id) !== user.ministry_id
+  ) {
+    res.status(403).json({ error: 'لا يمكنك رفع مستندات خارج نطاق جهتك أو وزارتك.' });
+    return;
+  }
+
+  if (!targetMinistryId && user.role !== 'supreme_admin') {
+    res.status(403).json({ error: 'يجب أن تكون معيناً في جهة معتمدة لرفع المستندات.' });
+    return;
+  }
+
+  const minRow = targetMinistryId
+    ? (db.prepare('SELECT id, slug, name FROM ministries WHERE id = ?').get(targetMinistryId) as
+        | { id: number; slug: string; name: string }
+        | undefined)
+    : undefined;
+  if (targetMinistryId && !minRow) {
+    res.status(404).json({ error: 'الجهة المختارة غير موجودة.' });
+    return;
+  }
+
+  const title = cleanStr(req.body?.title, 180);
+  const doc_type = cleanStr(req.body?.doc_type, 80) || 'مستند رسمي';
+  const notes = cleanStr(req.body?.notes, 600);
+  const rawFilename = cleanStr(req.body?.filename, 180);
+  const fileBase64 = typeof req.body?.fileBase64 === 'string' ? req.body.fileBase64.trim() : '';
+
+  if (!title || !rawFilename || !fileBase64) {
+    res.status(400).json({ error: 'يرجى إدخال عنوان المستند وإرفاق ملف بصيغة PDF أو PNG أو JPG أو WEBP.' });
+    return;
+  }
+
+  const allowedExt = new Map<string, string>([
+    ['.pdf', 'application/pdf'],
+    ['.png', 'image/png'],
+    ['.jpg', 'image/jpeg'],
+    ['.jpeg', 'image/jpeg'],
+    ['.webp', 'image/webp'],
+    ['.mp4', 'video/mp4'],
+    ['.webm', 'video/webm'],
+  ]);
+
+  const ext = path.extname(rawFilename).toLowerCase();
+  const mimeFromExt = allowedExt.get(ext);
+  if (!mimeFromExt) {
+    res.status(400).json({ error: 'الصيغ المسموحة فقط هي: PDF, PNG, JPG, WEBP, MP4, WEBM.' });
+    return;
+  }
+
+  const strippedBase64 = fileBase64.replace(/^data:[^;]+;base64,/, '');
+  const buffer = Buffer.from(strippedBase64, 'base64');
+  if (buffer.length === 0 || buffer.length > 10 * 1024 * 1024) {
+    res.status(400).json({ error: 'حجم الملف يجب ألا يتجاوز 10 ميجابايت.' });
+    return;
+  }
+
+  // Validate magic bytes for PDF/PNG/JPG/WEBP/MP4/WEBM
+  const isPdf = ext === '.pdf' && buffer.subarray(0, 4).toString('ascii') === '%PDF';
+  const isPng = ext === '.png' && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  const isJpg = (ext === '.jpg' || ext === '.jpeg') && buffer[0] === 0xff && buffer[1] === 0xd8;
+  const isWebp =
+    ext === '.webp' &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  const isMp4 = ext === '.mp4' && buffer.length >= 12 && buffer.subarray(4, 8).toString('ascii') === 'ftyp';
+  const isWebm =
+    ext === '.webm' &&
+    buffer.length >= 4 &&
+    buffer[0] === 0x1a &&
+    buffer[1] === 0x45 &&
+    buffer[2] === 0xdf &&
+    buffer[3] === 0xa3;
+
+  if (!isPdf && !isPng && !isJpg && !isWebp && !isMp4 && !isWebm) {
+    res.status(400).json({ error: 'محتوى الملف لا يطابق الصيغة المحددة (PDF/PNG/JPG/WEBP/MP4/WEBM).' });
+    return;
+  }
+
+  const entityMeta = getEntityDocMeta(minRow?.slug, minRow?.name);
+  const requestedScope = cleanStr(req.body?.specialization_scope, 40);
+  const specialization_scope =
+    user.role === 'supreme_admin' || (user.role === 'minister' && user.rank_level !== 25)
+      ? requestedScope || 'all'
+      : spec.key;
+
+  const today = new Date().toISOString().slice(0, 10);
+  const storedFilename = `${entityMeta.code}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}${ext}`;
+  const targetPath = path.resolve(entityDocsDir, storedFilename);
+  if (!targetPath.startsWith(entityDocsDir + path.sep)) {
+    res.status(400).json({ error: 'مسار الملف غير صالح.' });
+    return;
+  }
+  fs.writeFileSync(targetPath, buffer);
+
+  const driveFolder = `GOV-RP-KSA1-DRIVE/${entityMeta.folderName}`;
+
+  const inserted = db.transaction(() => {
+    const existingCountRow = db
+      .prepare("SELECT COUNT(*) as c FROM entity_documents WHERE entity_code = ? AND serial_number LIKE ?")
+      .get(entityMeta.code, `GOV-${entityMeta.code}-%-${today}`) as { c: number };
+
+    let seq = existingCountRow.c + 1;
+    let serialNumber = `GOV-${entityMeta.code}-${String(seq).padStart(3, '0')}-${today}`;
+    while (db.prepare('SELECT id FROM entity_documents WHERE serial_number = ?').get(serialNumber)) {
+      seq++;
+      serialNumber = `GOV-${entityMeta.code}-${String(seq).padStart(3, '0')}-${today}`;
+    }
+
+    const info = db
+      .prepare(
+        `INSERT INTO entity_documents (
+           serial_number, ministry_id, entity_code, entity_name, specialization_scope,
+           title, doc_type, notes, filename, stored_filename, mime_type, file_size,
+           uploaded_by_user_id, uploaded_by_name, drive_folder, drive_sync_status
+         )
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'archived_locally')`
+      )
+      .run(
+        serialNumber,
+        minRow?.id ?? null,
+        entityMeta.code,
+        entityMeta.entityName,
+        specialization_scope,
+        title,
+        doc_type,
+        notes,
+        path.basename(rawFilename),
+        storedFilename,
+        mimeFromExt,
+        buffer.length,
+        safeActorId(user.id),
+        user.full_name,
+        driveFolder
+      );
+
+    return {
+      id: Number(info.lastInsertRowid),
+      serialNumber,
+    };
+  })();
+
+  const driveRes = await pushDocumentToAppsScript({
+    serial_number: inserted.serialNumber,
+    entity_code: entityMeta.code,
+    entity_name: entityMeta.entityName,
+    specialization_scope,
+    title,
+    doc_type,
+    filename: path.basename(rawFilename),
+    mime_type: mimeFromExt,
+    uploaded_by_name: user.full_name,
+    drive_folder: driveFolder,
+    base64Data: buffer.length <= 2 * 1024 * 1024 ? strippedBase64 : undefined,
+  });
+
+  if (driveRes.ok) {
+    db.prepare("UPDATE entity_documents SET drive_sync_status = 'synced_to_drive' WHERE id = ?").run(inserted.id);
+  }
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: 'رفع مستند جهوي موثق',
+    target: `${inserted.serialNumber} (${entityMeta.entityName})`,
+    newValue: title,
+  });
+
+  const docRecord = db.prepare('SELECT * FROM entity_documents WHERE id = ?').get(inserted.id);
+  res.status(201).json({ document: docRecord, driveMessage: driveRes.message });
+});
+
+app.get('/api/documents/:id/file', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'معرف المستند غير صالح.' });
+    return;
+  }
+
+  const doc = db.prepare('SELECT * FROM entity_documents WHERE id = ?').get(id) as
+    | {
+        id: number;
+        serial_number: string;
+        ministry_id: number | null;
+        specialization_scope: string;
+        uploaded_by_user_id: number | null;
+        filename: string;
+        stored_filename: string;
+        mime_type: string;
+      }
+    | undefined;
+
+  if (!doc) {
+    res.status(404).json({ error: 'المستند غير موجود.' });
+    return;
+  }
+
+  if (!canUserSeeDocument(user, doc)) {
+    res.status(403).json({ error: 'غير مصرح لك بعرض هذا المستند.' });
+    return;
+  }
+
+  const safeBase = path.basename(doc.stored_filename);
+  const resolved = path.resolve(entityDocsDir, safeBase);
+  if (!resolved.startsWith(entityDocsDir + path.sep) || !fs.existsSync(resolved)) {
+    res.status(404).json({ error: 'ملف المستند غير موجود على الخادم.' });
+    return;
+  }
+
+  const disposition = req.query.download === '1' ? 'attachment' : 'inline';
+  res.setHeader('Content-Type', doc.mime_type);
+  res.setHeader(
+    'Content-Disposition',
+    `${disposition}; filename="${doc.serial_number}${path.extname(safeBase)}"; filename*=UTF-8''${encodeURIComponent(doc.filename)}`
+  );
+  res.sendFile(resolved);
+});
+
+app.delete('/api/documents/:id', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const id = Number(req.params.id);
+  const doc = db.prepare('SELECT * FROM entity_documents WHERE id = ?').get(id) as
+    | {
+        id: number;
+        serial_number: string;
+        ministry_id: number | null;
+        stored_filename: string;
+      }
+    | undefined;
+  if (!doc) {
+    res.status(404).json({ error: 'المستند غير موجود.' });
+    return;
+  }
+
+  const canDelete =
+    user.role === 'supreme_admin' ||
+    (user.role === 'minister' &&
+      user.rank_level !== 25 &&
+      user.ministry_verified === 'approved' &&
+      doc.ministry_id === user.ministry_id);
+
+  if (!canDelete) {
+    res.status(403).json({ error: 'حذف المستند محصور بوزير الجهة المعنية أو Super Admin فقط.' });
+    return;
+  }
+
+  const resolved = path.resolve(entityDocsDir, path.basename(doc.stored_filename));
+  if (resolved.startsWith(entityDocsDir + path.sep) && fs.existsSync(resolved)) {
+    try {
+      fs.unlinkSync(resolved);
+    } catch {
+      // continue metadata deletion
+    }
+  }
+  db.prepare('DELETE FROM entity_documents WHERE id = ?').run(id);
+  res.json({ ok: true });
 });
 
 app.get('/api/portal/hr-requests', requireAuth, (req: AuthedRequest, res) => {
@@ -1421,12 +3432,13 @@ app.get('/api/portal/hr-requests', requireAuth, (req: AuthedRequest, res) => {
     const rows = db
       .prepare(
         `SELECT r.*, u.full_name, u.game_id, u.ministry_id AS current_ministry_id,
+                u.rank_level AS current_rank_level, u.title AS current_title,
                 cm.name AS current_ministry_name, tm.name AS target_ministry_name
          FROM hr_requests r
          JOIN users u ON u.id = r.user_id
          LEFT JOIN ministries cm ON cm.id = u.ministry_id
          LEFT JOIN ministries tm ON tm.id = r.target_ministry_id
-         ORDER BY r.id DESC`
+         ORDER BY CASE WHEN r.status IN ('pending', 'pending_super_admin') THEN 0 ELSE 1 END, r.id DESC`
       )
       .all();
     res.json({ requests: rows });
@@ -1437,15 +3449,16 @@ app.get('/api/portal/hr-requests', requireAuth, (req: AuthedRequest, res) => {
     const rows = db
       .prepare(
         `SELECT r.*, u.full_name, u.ministry_id AS current_ministry_id,
+                u.rank_level AS current_rank_level, u.title AS current_title,
                 cm.name AS current_ministry_name, tm.name AS target_ministry_name
          FROM hr_requests r
          JOIN users u ON u.id = r.user_id
          LEFT JOIN ministries cm ON cm.id = u.ministry_id
          LEFT JOIN ministries tm ON tm.id = r.target_ministry_id
-         WHERE u.ministry_id = ? OR r.user_id = ?
-         ORDER BY r.id DESC`
+         WHERE u.ministry_id = ? OR r.target_ministry_id = ? OR r.user_id = ?
+         ORDER BY CASE WHEN r.status IN ('pending', 'pending_super_admin') THEN 0 ELSE 1 END, r.id DESC`
       )
-      .all(user.ministry_id, user.id);
+      .all(user.ministry_id, user.ministry_id, user.id);
     res.json({ requests: rows });
     return;
   }
@@ -1453,6 +3466,7 @@ app.get('/api/portal/hr-requests', requireAuth, (req: AuthedRequest, res) => {
   const rows = db
     .prepare(
       `SELECT r.*, u.full_name, u.ministry_id AS current_ministry_id,
+              u.rank_level AS current_rank_level, u.title AS current_title,
               cm.name AS current_ministry_name, tm.name AS target_ministry_name
        FROM hr_requests r
        JOIN users u ON u.id = r.user_id
@@ -1482,12 +3496,59 @@ app.post('/api/portal/hr-requests', requireAuth, requireVerifiedMinistry, requir
     return;
   }
 
+  let target_rank: number | null = null;
+  let target_title: string | null = null;
+
+  if (request_type === 'transfer' && target_ministry_id) {
+    const minExists = db.prepare('SELECT id, name FROM ministries WHERE id = ?').get(target_ministry_id) as
+      | { id: number; name: string }
+      | undefined;
+    if (!minExists) {
+      res.status(404).json({ error: 'الوزارة الهدف غير موجودة.' });
+      return;
+    }
+
+    const resolvedTarget = resolveBidirectionalRankTitle({
+      rankLevel: req.body?.target_rank ?? req.authUser!.rank_level,
+      title: req.body?.target_title ?? req.authUser!.title,
+      syncMode: req.body?.syncMode === 'by_title' || req.body?.syncMode === 'by_rank' ? req.body.syncMode : 'auto',
+      currentRankLevel: req.authUser!.rank_level,
+      currentTitle: req.authUser!.title,
+    });
+    target_rank = resolvedTarget.rank_level;
+    target_title = resolvedTarget.title;
+  }
+
   const info = db
     .prepare(
-      `INSERT INTO hr_requests (user_id, request_type, target_ministry_id, reason, status)
-       VALUES (?, ?, ?, ?, 'pending')`
+      `INSERT INTO hr_requests
+         (user_id, request_type, target_ministry_id, target_rank, target_title, reason, status, minister_status, super_admin_status)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', 'pending', 'pending')`
     )
-    .run(req.authUser!.id, request_type, target_ministry_id, reason);
+    .run(req.authUser!.id, request_type, target_ministry_id, target_rank, target_title, reason);
+
+  // Notify relevant Minister(s) + Super Admin
+  const notifyUserIds = new Set<number>();
+  const ministryIdsToNotify = [req.authUser!.ministry_id, target_ministry_id].filter((x): x is number => Boolean(x));
+  for (const minId of ministryIdsToNotify) {
+    const ministers = db
+      .prepare("SELECT id FROM users WHERE status = 'active' AND ministry_id = ? AND role = 'minister' AND rank_level != 25")
+      .all(minId) as Array<{ id: number }>;
+    for (const m of ministers) {
+      if (m.id !== req.authUser!.id) notifyUserIds.add(m.id);
+    }
+  }
+  const admins = db.prepare("SELECT id FROM users WHERE status = 'active' AND role = 'supreme_admin'").all() as Array<{ id: number }>;
+  for (const a of admins) {
+    if (a.id !== req.authUser!.id) notifyUserIds.add(a.id);
+  }
+  for (const uid of notifyUserIds) {
+    createNotification(
+      uid,
+      request_type === 'transfer' ? 'طلب نقل إداري جديد (موافقة مزدوجة)' : 'طلب استقالة جديد',
+      `تقدم ${req.authUser!.full_name} بطلب ${request_type === 'transfer' ? `نقل إلى الرتبة ${target_rank} (${target_title})` : 'استقالة'}.`
+    );
+  }
 
   logAudit({
     actorName: req.authUser!.full_name,
@@ -1495,6 +3556,7 @@ app.post('/api/portal/hr-requests', requireAuth, requireVerifiedMinistry, requir
     actorRole: req.authUser!.role,
     action: request_type === 'resignation' ? 'رفع طلب استقالة' : 'رفع طلب نقل',
     target: req.authUser!.ministry_name || 'الحكومة',
+    newValue: target_rank ? `رتبة ${target_rank} — ${target_title}` : undefined,
     reason,
   });
 
@@ -1502,26 +3564,30 @@ app.post('/api/portal/hr-requests', requireAuth, requireVerifiedMinistry, requir
   res.status(201).json({ request: created });
 });
 
-app.patch('/api/portal/hr-requests/:id', requireAuth, requireVerifiedMinistry, requireRoles(['supreme_admin', 'minister']), (req: AuthedRequest, res) => {
-  if (req.authUser!.rank_level === 25 && req.authUser!.role !== 'supreme_admin') {
+app.patch('/api/portal/hr-requests/:id', requireAuth, requireVerifiedMinistry, requireRoles(['supreme_admin', 'minister']), async (req: AuthedRequest, res) => {
+  const actor = req.authUser!;
+  if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
     res.status(403).json({ error: 'البت في طلبات النقل والاستقالة حصري للوزير فقط.' });
     return;
   }
   const id = Number(req.params.id);
-  const status = req.body?.status === 'approved' ? 'approved' : req.body?.status === 'rejected' ? 'rejected' : null;
+  const decision = req.body?.status === 'approved' ? 'approved' : req.body?.status === 'rejected' ? 'rejected' : null;
   const reviewer_note = cleanStr(req.body?.reviewer_note, 500);
 
-  if (!Number.isInteger(id) || !status) {
+  if (!Number.isInteger(id) || !decision) {
     res.status(400).json({ error: 'بيانات المراجعة غير صالحة.' });
     return;
   }
 
   const reqRow = db
     .prepare(
-      `SELECT r.*, u.ministry_id AS user_ministry_id, u.full_name, u.game_id, m.slug AS user_ministry_slug
+      `SELECT r.*, u.ministry_id AS user_ministry_id, u.full_name, u.game_id,
+              u.role AS user_role, u.rank_level AS user_rank_level, u.title AS user_title,
+              m.slug AS user_ministry_slug, tm.name AS target_ministry_name
        FROM hr_requests r
        JOIN users u ON u.id = r.user_id
        LEFT JOIN ministries m ON m.id = u.ministry_id
+       LEFT JOIN ministries tm ON tm.id = r.target_ministry_id
        WHERE r.id = ?`
     )
     .get(id) as
@@ -1530,10 +3596,19 @@ app.patch('/api/portal/hr-requests/:id', requireAuth, requireVerifiedMinistry, r
         user_id: number;
         full_name: string;
         game_id: string;
+        user_role: AppRole;
+        user_rank_level: number;
+        user_title: string;
         request_type: 'resignation' | 'transfer';
         target_ministry_id: number | null;
+        target_rank: number | null;
+        target_title: string | null;
+        status: string;
+        minister_status: string | null;
+        super_admin_status: string | null;
         user_ministry_id: number | null;
         user_ministry_slug: string | null;
+        target_ministry_name: string | null;
       }
     | undefined;
 
@@ -1541,41 +3616,151 @@ app.patch('/api/portal/hr-requests/:id', requireAuth, requireVerifiedMinistry, r
     res.status(404).json({ error: 'الطلب غير موجود.' });
     return;
   }
+  if (reqRow.status === 'approved' || reqRow.status === 'rejected') {
+    res.status(400).json({ error: 'تم البت النهائي في هذا الطلب مسبقاً.' });
+    return;
+  }
 
-  if (req.authUser!.role === 'minister' && reqRow.user_ministry_id !== req.authUser!.ministry_id) {
+  const isMinisterInvolved =
+    actor.role === 'minister' &&
+    Boolean(actor.ministry_id) &&
+    (reqRow.user_ministry_id === actor.ministry_id || reqRow.target_ministry_id === actor.ministry_id);
+
+  if (actor.role === 'minister' && !isMinisterInvolved) {
     res.status(403).json({ error: 'لا يمكنك البت في طلبات موظفي جهة أخرى.' });
     return;
   }
 
-  const tx = db.transaction(() => {
-    db.prepare(
-      "UPDATE hr_requests SET status = ?, reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
-    ).run(status, reviewer_note, id);
+  let finalizedTransfer = false;
+  let finalizedResignation = false;
+  let responseMessage = 'تم تسجيل القرار الإداري.';
 
-    if (status === 'approved') {
-      if (reqRow.request_type === 'transfer' && reqRow.target_ministry_id) {
-        db.prepare("UPDATE users SET ministry_id = ?, ministry_verified = 'approved' WHERE id = ?").run(reqRow.target_ministry_id, reqRow.user_id);
-        createNotification(reqRow.user_id, 'اعتماد طلب النقل', `تمت الموافقة على طلب نقلك. ${reviewer_note}`);
-      } else if (reqRow.request_type === 'resignation') {
-        db.prepare("UPDATE users SET status = 'resigned' WHERE id = ?").run(reqRow.user_id);
-        createNotification(reqRow.user_id, 'اعتماد الاستقالة', `تم قبول طلب الاستقالة وتجميد الصلاحيات. ${reviewer_note}`);
+  const finalizeTransfer = () => {
+    if (!reqRow.target_ministry_id) return;
+    const resolved = resolveBidirectionalRankTitle({
+      rankLevel: reqRow.target_rank ?? reqRow.user_rank_level,
+      title: reqRow.target_title ?? reqRow.user_title,
+      syncMode: 'by_rank',
+      currentRankLevel: reqRow.user_rank_level,
+      currentTitle: reqRow.user_title,
+    });
+    const nextRole = deriveSingleRankRole(resolved.rank_level, {
+      preserveSpecialRole:
+        reqRow.user_role === 'supreme_admin' || reqRow.user_role === 'admin_game'
+          ? reqRow.user_role
+          : undefined,
+    });
+
+    db.prepare(
+      "UPDATE hr_requests SET status = 'approved', minister_status = 'approved', super_admin_status = 'approved', reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
+    ).run(reviewer_note, id);
+
+    db.prepare(
+      `UPDATE users
+       SET ministry_id = ?, rank_level = ?, title = ?, role = ?,
+           ministry_verified = 'approved', is_preassigned = 1, pending_ministry_id = NULL
+       WHERE id = ?`
+    ).run(reqRow.target_ministry_id, resolved.rank_level, resolved.title, nextRole, reqRow.user_id);
+
+    createNotification(
+      reqRow.user_id,
+      'اعتماد النقل النهائي وتحديث الصلاحيات',
+      `تمت الموافقة المزدوجة (الوزير + Super Admin) على نقلك إلى ${reqRow.target_ministry_name || 'الجهة الجديدة'} برتبة (${resolved.rank_level}) ${resolved.title}. ${reviewer_note}`
+    );
+    finalizedTransfer = true;
+    responseMessage = 'تمت الموافقة النهائية على النقل وتحديث الرتبة والوزارة والصلاحيات والمزامنة مع القاعدة.';
+  };
+
+  const tx = db.transaction(() => {
+    if (decision === 'rejected') {
+      if (actor.role === 'minister') {
+        db.prepare(
+          "UPDATE hr_requests SET status = 'rejected', minister_status = 'rejected', minister_reviewer_id = ?, minister_reviewed_at = datetime('now'), reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
+        ).run(safeActorId(actor.id), reviewer_note, id);
+      } else {
+        db.prepare(
+          "UPDATE hr_requests SET status = 'rejected', super_admin_status = 'rejected', super_admin_reviewed_at = datetime('now'), reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
+        ).run(reviewer_note, id);
+      }
+      createNotification(reqRow.user_id, 'رفض الطلب الإداري', `تم رفض الطلب الإداري دون تغيير بياناتك الحالية. ${reviewer_note}`);
+      responseMessage = 'تم رفض الطلب مع بقاء بيانات الموظف كما هي.';
+      return;
+    }
+
+    if (reqRow.request_type === 'resignation') {
+      db.prepare(
+        "UPDATE hr_requests SET status = 'approved', reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
+      ).run(reviewer_note, id);
+      db.prepare(
+        "UPDATE users SET status = 'resigned', ministry_id = NULL, is_preassigned = 0, ministry_verified = 'unassigned' WHERE id = ?"
+      ).run(reqRow.user_id);
+      recordEmployeeArchiveAndSyncCitizen({
+        gameId: reqRow.game_id,
+        fullName: reqRow.full_name,
+        actionType: 'resigned',
+        ministryId: reqRow.user_ministry_id,
+        ministryName: reqRow.user_ministry_slug || '',
+        rankLevel: reqRow.user_rank_level,
+        title: reqRow.user_title,
+        reason: reviewer_note || 'اعتماد الاستقالة',
+        recordedBy: actor.full_name,
+        moveToCitizen: true,
+      });
+      createNotification(reqRow.user_id, 'اعتماد الاستقالة', `تم قبول طلب الاستقالة وأرشفة الخدمة. ${reviewer_note}`);
+      finalizedResignation = true;
+      responseMessage = 'تم اعتماد الاستقالة وأرشفة الموظف ونقله إلى سجل المواطنين.';
+      return;
+    }
+
+    // Dual-approval external transfer workflow: requires BOTH Minister AND Super Admin
+    if (actor.role === 'minister') {
+      db.prepare(
+        "UPDATE hr_requests SET minister_status = 'approved', minister_reviewer_id = ?, minister_reviewed_at = datetime('now'), reviewer_note = CASE WHEN ? != '' THEN ? ELSE reviewer_note END WHERE id = ?"
+      ).run(safeActorId(actor.id), reviewer_note, reviewer_note, id);
+
+      if (reqRow.super_admin_status === 'approved') {
+        finalizeTransfer();
+      } else {
+        db.prepare("UPDATE hr_requests SET status = 'pending_super_admin' WHERE id = ?").run(id);
+        createNotification(
+          reqRow.user_id,
+          'موافقة الوزير على طلب النقل',
+          `وافق معالي الوزير على طلب نقلك إلى ${reqRow.target_ministry_name || 'الجهة المطلوبة'}، والطلب الآن بانتظار موافقة Super Admin النهائية.`
+        );
+        responseMessage = 'تمت موافقة الوزير — الطلب الآن بانتظار الاعتماد النهائي من Super Admin (/admin).';
       }
     } else {
-      createNotification(reqRow.user_id, 'تحديث حول طلبك الإداري', `تم رفض الطلب الإداري. ${reviewer_note}`);
+      // actor.role === 'supreme_admin'
+      db.prepare(
+        "UPDATE hr_requests SET super_admin_status = 'approved', super_admin_reviewed_at = datetime('now'), reviewer_note = CASE WHEN ? != '' THEN ? ELSE reviewer_note END WHERE id = ?"
+      ).run(reviewer_note, reviewer_note, id);
+
+      if (reqRow.minister_status === 'approved') {
+        finalizeTransfer();
+      } else {
+        db.prepare("UPDATE hr_requests SET status = 'pending' WHERE id = ?").run(id);
+        responseMessage = 'تم تسجيل موافقة Super Admin — لا يتم تنفيذ النقل إلا بعد موافقة الوزير المختص أيضاً.';
+      }
     }
   });
   tx();
 
+  let syncResult = null;
+  if (finalizedTransfer || finalizedResignation) {
+    syncResult = await pushEmployeeToAppsScript(reqRow.user_id);
+  }
+
   logAudit({
-    actorName: req.authUser!.full_name,
-    actorGameId: req.authUser!.game_id,
-    actorRole: req.authUser!.role,
-    action: `${status === 'approved' ? 'اعتماد' : 'رفض'} ${reqRow.request_type === 'resignation' ? 'استقالة' : 'نقل'}`,
+    actorName: actor.full_name,
+    actorGameId: actor.role === 'supreme_admin' && actor.id <= 0 ? 'HIDDEN' : actor.game_id,
+    actorRole: actor.role,
+    action: `${decision === 'approved' ? 'موافقة' : 'رفض'} ${reqRow.request_type === 'resignation' ? 'استقالة' : 'نقل مزدوج الاعتماد'}`,
     target: reqRow.full_name,
+    newValue: finalizedTransfer ? `نقل معتمد إلى ${reqRow.target_ministry_name || ''}` : responseMessage,
     reason: reviewer_note,
   });
 
-  res.json({ ok: true });
+  res.json({ ok: true, finalized: finalizedTransfer || finalizedResignation, message: responseMessage, syncResult });
 });
 
 // ============================================================================
@@ -1809,7 +3994,7 @@ app.post('/api/hr/whitelist', requireAuth, requireVerifiedMinistry, (req: Authed
       target_rank,
       target_title,
       codeHash,
-      req.authUser!.id
+      safeActorId(req.authUser!.id)
     );
 
   logAudit({
@@ -1888,6 +4073,17 @@ app.get('/api/ministry-admin/workspace', requireAuth, requireVerifiedMinistry, (
   }
 
   const requestedMinId = req.query.ministry_id ? Number(req.query.ministry_id) : user.ministry_id;
+  if (
+    user.role !== 'supreme_admin' &&
+    !hasOversight &&
+    requestedMinId &&
+    user.ministry_id &&
+    requestedMinId !== user.ministry_id
+  ) {
+    res.status(403).json({ error: 'لا يمكنك الاطلاع على بيانات وزارة أخرى.' });
+    return;
+  }
+
   const targetMinistryId =
     user.role === 'supreme_admin' || hasOversight
       ? requestedMinId || user.ministry_id
@@ -2121,14 +4317,20 @@ app.post('/api/ministry-admin/submissions/:id/review', requireAuth, requireVerif
       `UPDATE exam_submissions
        SET status = ?, reviewer_id = ?, reviewer_note = ?, reviewed_at = datetime('now')
        WHERE id = ?`
-    ).run(decision, req.authUser!.id, reviewer_note, subId);
+    ).run(decision, safeActorId(req.authUser!.id), reviewer_note, subId);
 
     if (decision === 'approved') {
+      const resolvedInit = resolveBidirectionalRankTitle({
+        rankLevel: initial_rank,
+        title: initial_title,
+        syncMode: 'by_rank',
+      });
+      const derivedRole = deriveSingleRankRole(resolvedInit.rank_level);
       db.prepare(
         `UPDATE users
-         SET role = 'employee', ministry_id = ?, ministry_verified = 'approved', rank_level = ?, title = ?
+         SET role = ?, ministry_id = ?, ministry_verified = 'approved', is_preassigned = 1, rank_level = ?, title = ?
          WHERE id = ? AND role = 'trainee'`
-      ).run(sub.ministry_id, initial_rank, initial_title, sub.trainee_user_id);
+      ).run(derivedRole, sub.ministry_id, resolvedInit.rank_level, resolvedInit.title, sub.trainee_user_id);
 
       createNotification(
         sub.trainee_user_id,
@@ -2156,6 +4358,7 @@ app.post('/api/ministry-admin/submissions/:id/review', requireAuth, requireVerif
   });
 
   if (decision === 'approved') {
+    await pushEmployeeToAppsScript(sub.trainee_user_id);
     await sendDiscordWebhook(
       `قرار قبول وتعيين في ${sub.ministry_name}`,
       `تم اعتماد الموظف **${sub.trainee_name}** في منصب **${initial_title}** برتبة **${initial_rank}**.`
@@ -2206,7 +4409,7 @@ app.post('/api/ministry-admin/join-requests/:id/suggest', requireAuth, requireVe
 });
 
 // Minister-Only Final Accept / Reject on Join Request (Deputy Rank 25 STRICTLY BLOCKED 403)
-app.post('/api/ministry-admin/join-requests/:id/decide', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+app.post('/api/ministry-admin/join-requests/:id/decide', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), async (req: AuthedRequest, res) => {
   const actor = req.authUser!;
   if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
     res.status(403).json({
@@ -2257,16 +4460,22 @@ app.post('/api/ministry-admin/join-requests/:id/decide', requireAuth, requireVer
   const tx = db.transaction(() => {
     db.prepare(
       "UPDATE ministry_join_requests SET status = ?, reviewer_id = ?, reviewer_note = ?, reviewed_at = datetime('now') WHERE id = ?"
-    ).run(decision, actor.id, reviewer_note, id);
+    ).run(decision, safeActorId(actor.id), reviewer_note, id);
 
     if (decision === 'approved') {
-      const nextRole = joinReq.user_role === 'trainee' ? 'employee' : joinReq.user_role;
       const nextRank = joinReq.user_rank < 3 ? 7 : joinReq.user_rank;
+      const resolved = resolveBidirectionalRankTitle({ rankLevel: nextRank, syncMode: 'by_rank' });
+      const nextRole = deriveSingleRankRole(resolved.rank_level, {
+        preserveSpecialRole:
+          joinReq.user_role === 'supreme_admin' || joinReq.user_role === 'admin_game'
+            ? joinReq.user_role
+            : undefined,
+      });
       db.prepare(
         `UPDATE users
-         SET ministry_id = ?, pending_ministry_id = NULL, ministry_verified = 'approved', role = ?, rank_level = ?
+         SET ministry_id = ?, pending_ministry_id = NULL, ministry_verified = 'approved', is_preassigned = 1, role = ?, rank_level = ?, title = ?
          WHERE id = ?`
-      ).run(joinReq.target_ministry_id, nextRole, nextRank, joinReq.user_id);
+      ).run(joinReq.target_ministry_id, nextRole, resolved.rank_level, resolved.title, joinReq.user_id);
 
       createNotification(
         joinReq.user_id,
@@ -2283,6 +4492,10 @@ app.post('/api/ministry-admin/join-requests/:id/decide', requireAuth, requireVer
   });
   tx();
 
+  if (decision === 'approved') {
+    await pushEmployeeToAppsScript(joinReq.user_id);
+  }
+
   logAudit({
     actorName: actor.full_name,
     actorGameId: actor.game_id,
@@ -2296,7 +4509,7 @@ app.post('/api/ministry-admin/join-requests/:id/decide', requireAuth, requireVer
 });
 
 // Minister-Only Direct Add Employee to Ministry (Deputy Rank 25 STRICTLY BLOCKED 403)
-app.post('/api/ministry-admin/staff/direct-add', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+app.post('/api/ministry-admin/staff/direct-add', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), async (req: AuthedRequest, res) => {
   const actor = req.authUser!;
   if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
     res.status(403).json({ error: 'الإضافة المباشرة للموظفين حصرية للوزير فقط.' });
@@ -2313,8 +4526,13 @@ app.post('/api/ministry-admin/staff/direct-add', requireAuth, requireVerifiedMin
   const full_name = cleanStr(req.body?.full_name, 100);
   const game_id = cleanStr(req.body?.game_id, 30);
   const maxAllowedRank = actor.role === 'supreme_admin' ? 30 : 25;
-  const rank_level = Math.max(1, Math.min(maxAllowedRank, Number(req.body?.rank_level) || 7));
-  const title = cleanStr(req.body?.title, 100) || getUserRankName(rank_level);
+  const resolved = resolveBidirectionalRankTitle({
+    rankLevel: Math.max(1, Math.min(maxAllowedRank, Number(req.body?.rank_level) || 7)),
+    title: cleanStr(req.body?.title, 100),
+    syncMode: req.body?.syncMode === 'by_title' ? 'by_title' : 'by_rank',
+  });
+  const rank_level = Math.max(1, Math.min(maxAllowedRank, resolved.rank_level));
+  const title = resolved.title;
 
   if (!full_name || !game_id) {
     res.status(400).json({ error: 'الاسم و Game ID والرتبة مطلوبة.' });
@@ -2341,48 +4559,210 @@ app.post('/api/ministry-admin/staff/direct-add', requireAuth, requireVerifiedMin
     return;
   }
 
-  const nextRole: AppRole =
-    existing?.role === 'supreme_admin' ? 'supreme_admin' : rank_level === 25 ? 'minister' : 'employee';
+  const nextRole = deriveSingleRankRole(rank_level, {
+    preserveSpecialRole: existing?.role === 'supreme_admin' ? 'supreme_admin' : undefined,
+  });
+
+  const approvalStatus = actor.role === 'supreme_admin' ? 'موافق عليه' : 'بانتظار موافقة Super Admin';
 
   let userId: number;
   if (existing) {
     db.prepare(
       `UPDATE users
        SET full_name = ?, role = ?, title = ?, ministry_id = ?, rank_level = ?,
-           is_preassigned = 1, ministry_verified = 'approved', pending_ministry_id = NULL, status = 'active'
+           is_preassigned = 1, ministry_verified = 'approved', pending_ministry_id = NULL, status = 'active',
+           approval_status = ?
        WHERE id = ?`
-    ).run(full_name, nextRole, title, targetMinistryId, rank_level, existing.id);
+    ).run(full_name, nextRole, title, targetMinistryId, rank_level, approvalStatus, existing.id);
     userId = existing.id;
   } else {
     const info = db
       .prepare(
-        `INSERT INTO users (game_id, full_name, role, title, ministry_id, rank_level, status, is_preassigned, ministry_verified)
-         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, 'approved')`
+        `INSERT INTO users (game_id, full_name, role, title, ministry_id, rank_level, status, is_preassigned, ministry_verified, approval_status)
+         VALUES (?, ?, ?, ?, ?, ?, 'active', 1, 'approved', ?)`
       )
-      .run(game_id, full_name, nextRole, title, targetMinistryId, rank_level);
+      .run(game_id, full_name, nextRole, title, targetMinistryId, rank_level, approvalStatus);
     userId = Number(info.lastInsertRowid);
+  }
+
+  if (actor.role !== 'supreme_admin') {
+    db.prepare(`
+      INSERT INTO pending_minister_changes (
+        user_id, minister_user_id, ministry_id,
+        proposed_rank, proposed_title, proposed_parallel_title, proposed_status,
+        reason, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `).run(
+      userId,
+      actor.id,
+      targetMinistryId,
+      rank_level,
+      title,
+      title,
+      'active',
+      'طلب إضافة وتعيين موظف جديد من معالي الوزير'
+    );
   }
 
   createNotification(
     userId,
-    `تعيين مباشر في ${ministry.name}`,
-    `أضافك معالي الوزير مباشرة إلى ${ministry.name} برتبة ${getUserRankName(rank_level)} (${rank_level}).`
+    `طلب تعيين في ${ministry.name}`,
+    `تم تسجيل طلب تعيينك بواسطة معالي الوزير في ${ministry.name} برتبة ${title} (${rank_level}) بانتظار اعتماد Super Admin.`
   );
 
   logAudit({
     actorName: actor.full_name,
     actorGameId: actor.game_id,
     actorRole: actor.role,
-    action: 'إضافة موظف مباشرة للوزارة',
+    action: 'طلب إضافة موظف جديد للوزارة',
     target: `${full_name} (${game_id}) ← ${ministry.name}`,
-    newValue: `رتبة ${rank_level}`,
+    newValue: `رتبة ${rank_level} — ${title} (${approvalStatus})`,
   });
 
-  res.status(201).json({ staffMember: getUserById(userId) });
+  const syncResult = actor.role === 'supreme_admin' ? await pushEmployeeToAppsScript(userId, { field: 'full_update' }, actor.full_name) : { configured: false, ok: true, message: 'بانتظار موافقة Super Admin قبل المزامنة' };
+  res.status(201).json({ staffMember: getUserById(userId), syncResult, pendingApproval: actor.role !== 'supreme_admin' });
+});
+
+// Minister-Only Inline Staff Status / Rank / Title Editor (Strictly Scoped to Own Ministry)
+app.patch('/api/ministry-admin/staff/:userId', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), async (req: AuthedRequest, res) => {
+  const actor = req.authUser!;
+  if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
+    res.status(403).json({ error: 'تعديل أوضاع أو رتب الموظفين حصري للوزير فقط.' });
+    return;
+  }
+
+  const targetUid = Number(req.params.userId);
+  if (!Number.isInteger(targetUid) || targetUid <= 0) {
+    res.status(400).json({ error: 'معرف الموظف غير صالح.' });
+    return;
+  }
+  if (actor.id > 0 && targetUid === actor.id) {
+    res.status(400).json({ error: 'لا يمكنك تعديل رتبتك أو حالتك من هذا المسار.' });
+    return;
+  }
+
+  const target = db
+    .prepare('SELECT id, full_name, game_id, role, title, rank_level, status, ministry_id FROM users WHERE id = ?')
+    .get(targetUid) as
+    | {
+        id: number;
+        full_name: string;
+        game_id: string;
+        role: AppRole;
+        title: string;
+        rank_level: number;
+        status: string;
+        ministry_id: number | null;
+      }
+    | undefined;
+
+  if (!target || !target.ministry_id) {
+    res.status(404).json({ error: 'الموظف غير مسجل في هذه الوزارة.' });
+    return;
+  }
+  if (target.role === 'supreme_admin' && actor.role !== 'supreme_admin') {
+    res.status(403).json({ error: 'لا يمكن تعديل حساب القيادة العليا.' });
+    return;
+  }
+  if (!isTargetMinistryActualMinister(actor, target.ministry_id)) {
+    res.status(403).json({ error: 'لا يمكنك تعديل موظفي وزارة أخرى.' });
+    return;
+  }
+
+  let nextStatus = target.status;
+  if (req.body?.status !== undefined) {
+    const normalized = normalizeStatusCode(req.body.status);
+    if (!normalized) {
+      res.status(400).json({ error: 'الحالة غير صالحة.' });
+      return;
+    }
+    nextStatus = normalized;
+  }
+
+  const maxAllowedRank = actor.role === 'supreme_admin' ? 30 : 25;
+  const hasRankOrTitle = req.body?.rank_level !== undefined || req.body?.title !== undefined;
+  const resolved = hasRankOrTitle
+    ? resolveBidirectionalRankTitle({
+        rankLevel: req.body?.rank_level !== undefined ? Math.max(1, Math.min(maxAllowedRank, Number(req.body.rank_level) || 1)) : undefined,
+        title: req.body?.title,
+        syncMode: req.body?.syncMode === 'by_title' || req.body?.syncMode === 'by_rank' ? req.body.syncMode : 'auto',
+        currentRankLevel: target.rank_level,
+        currentTitle: target.title,
+      })
+    : { rank_level: target.rank_level, rank_name: target.title, title: target.title };
+
+  if (resolved.rank_level > maxAllowedRank) {
+    res.status(403).json({ error: 'لا يمكن للوزير منح رتبة أعلى من رتبة نائب وزير (25).' });
+    return;
+  }
+
+  // Non-SuperAdmin ministers propose changes which go to Super Admin approval queue
+  if (actor.role !== 'supreme_admin') {
+    db.prepare(`
+      INSERT INTO pending_minister_changes (
+        user_id, minister_user_id, ministry_id,
+        proposed_rank, proposed_title, proposed_parallel_title, proposed_status,
+        reason, status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+    `).run(
+      target.id,
+      actor.id,
+      target.ministry_id,
+      resolved.rank_level,
+      resolved.title,
+      req.body?.parallel_title || resolved.title,
+      nextStatus,
+      cleanStr(req.body?.reason, 200) || 'تعديل مقترح من معالي الوزير بانتظار اعتماد Super Admin'
+    );
+    res.json({
+      pendingApproval: true,
+      message: 'تم رفع مقترح التعديل بنجاح إلى Super Admin بانتظار الاعتماد النهائي.',
+      staffMember: getUserById(target.id),
+    });
+    return;
+  }
+
+  const nextRole = deriveSingleRankRole(resolved.rank_level, {
+    preserveSpecialRole: target.role === 'supreme_admin' || target.role === 'admin_game' ? target.role : undefined,
+  });
+
+  db.prepare(
+    `UPDATE users
+     SET status = ?, rank_level = ?, title = ?, role = ?
+     WHERE id = ?`
+  ).run(nextStatus, resolved.rank_level, resolved.title, nextRole, target.id);
+
+  const syncResult = await pushEmployeeToAppsScript(target.id, {
+    field: nextStatus !== target.status && resolved.rank_level === target.rank_level ? 'الحالة' : 'الرتبة',
+    value:
+      nextStatus !== target.status && resolved.rank_level === target.rank_level
+        ? STATUS_AR_MAP[nextStatus] || nextStatus
+        : resolved.rank_level,
+  }, actor.full_name);
+
+  if (resolved.rank_level !== target.rank_level || nextStatus !== target.status) {
+    createNotification(
+      target.id,
+      'تحديث إداري من معالي الوزير',
+      `تم تحديث ملفك: الرتبة (${resolved.rank_level}) ${resolved.title} — الحالة: ${STATUS_AR_MAP[nextStatus] || nextStatus}.`
+    );
+  }
+
+  logAudit({
+    actorName: actor.full_name,
+    actorGameId: actor.game_id,
+    actorRole: actor.role,
+    action: 'تعديل مباشر لموظف الوزارة',
+    target: `${target.full_name} (${target.game_id})`,
+    oldValue: `رتبة ${target.rank_level} | ${STATUS_AR_MAP[target.status] || target.status}`,
+    newValue: `رتبة ${resolved.rank_level} | ${resolved.title} | ${STATUS_AR_MAP[nextStatus] || nextStatus}`,
+  });
+
+  res.json({ staffMember: getUserById(target.id), syncResult });
 });
 
 // Minister-Only Remove Staff from Ministry (Deputy Rank 25 STRICTLY BLOCKED 403)
-app.delete('/api/ministry-admin/staff/:userId', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+app.delete('/api/ministry-admin/staff/:userId', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), async (req: AuthedRequest, res) => {
   const actor = req.authUser!;
   if (actor.rank_level === 25 && actor.role !== 'supreme_admin') {
     res.status(403).json({ error: 'حذف الموظف من الوزارة حصري للوزير فقط.' });
@@ -2390,7 +4770,7 @@ app.delete('/api/ministry-admin/staff/:userId', requireAuth, requireVerifiedMini
   }
 
   const targetUid = Number(req.params.userId);
-  if (targetUid === actor.id) {
+  if (actor.id > 0 && targetUid === actor.id) {
     res.status(400).json({ error: 'لا يمكنك إزالة نفسك من الوزارة.' });
     return;
   }
@@ -2429,6 +4809,7 @@ app.delete('/api/ministry-admin/staff/:userId', requireAuth, requireVerifiedMini
     target: `${target.full_name} (${target.game_id})`,
   });
 
+  await pushEmployeeToAppsScript(target.id);
   res.json({ ok: true });
 });
 
@@ -2468,12 +4849,12 @@ app.get('/api/cabinet/oversight', requireAuth, requireVerifiedMinistry, (req: Au
   const allowed =
     user.role === 'supreme_admin' ||
     user.role === 'admin_game' ||
-    [30, 29, 28, 27, 26].includes(user.rank_level) ||
+    [30, 28, 27].includes(user.rank_level) ||
     user.ministry_slug === 'ombudsman' ||
     user.ministry_slug === 'government-cabinet';
 
   if (!allowed) {
-    res.status(403).json({ error: 'الدخول إلى المجلس الحكومي محصور برئيس الحكومة ونائبه ووزراء الدولة ووسيط المملكة.' });
+    res.status(403).json({ error: 'الدخول إلى المجلس الحكومي محصور برئيس الحكومة ونائبه ووسيط المملكة والملك.' });
     return;
   }
 
@@ -2509,10 +4890,13 @@ app.get('/api/cabinet/oversight', requireAuth, requireVerifiedMinistry, (req: Au
 
   const overview = portals.map((p) => {
     const members = staffAll.filter((s) => s.ministry_id === p.id);
+    const pendingCount = countMap.get(p.id) || 0;
     return {
       ...p,
       staffCount: members.length,
-      pendingJoinCount: countMap.get(p.id) || 0,
+      staff_count: members.length,
+      pendingJoinCount: pendingCount,
+      pending_join_requests: pendingCount,
       staff: members,
     };
   });
@@ -2524,7 +4908,18 @@ app.get('/api/cabinet/oversight', requireAuth, requireVerifiedMinistry, (req: Au
     user.rank_level === 27 ||
     user.ministry_slug === 'ombudsman';
 
-  res.json({ overview, canMonitorAllMinistries });
+  const cabinetLaws = db
+    .prepare(
+      `SELECT id, code_number, title, category, version, summary, content, review_stage, reviewer_note,
+              is_internal_applied, internal_applied_by, internal_applied_at, created_by_name, published_at
+       FROM laws
+       WHERE review_stage IN ('بانتظار مراجعة الإدارة', 'مرفوض - مرجع للوزير', 'بانتظار موافقة الملك')
+          OR is_internal_applied = 1
+       ORDER BY id DESC`
+    )
+    .all();
+
+  res.json({ overview, portals: overview, canMonitorAllMinistries, cabinetLaws });
 });
 
 // ============================================================================
@@ -2535,8 +4930,7 @@ function canHandleOmbudsman(user: AuthedRequest['authUser']): boolean {
   if (!user) return false;
   if (user.role === 'supreme_admin') return true;
   return (
-    user.role === 'minister' &&
-    user.rank_level !== 25 &&
+    (user.role === 'minister' || user.rank_level === 25) &&
     user.ministry_verified === 'approved' &&
     user.ministry_slug === 'ombudsman'
   );
@@ -2553,21 +4947,63 @@ function canHandlePrimeMinisterAssoc(user: AuthedRequest['authUser']): boolean {
   );
 }
 
-app.get('/api/admin/suggestions', requireAuth, (req: AuthedRequest, res) => {
+app.get('/api/admin/suggestions', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
   const user = req.authUser!;
-  if (canHandleOmbudsman(user)) {
-    const rows = db.prepare('SELECT * FROM suggestions ORDER BY id DESC').all();
+  if (user.role === 'supreme_admin') {
+    const filterPortal = cleanStr(req.query.routed_portal, 40);
+    const rows = filterPortal
+      ? db.prepare('SELECT * FROM suggestions WHERE routed_portal = ? ORDER BY id DESC').all(filterPortal)
+      : db.prepare('SELECT * FROM suggestions ORDER BY id DESC').all();
     res.json({ suggestions: rows });
     return;
   }
-  if (user.role === 'minister' && user.ministry_slug) {
-    // Ministry sees non-anonymous requests routed to its portal (never Ombudsman private grievances)
+  if (canHandleOmbudsman(user)) {
+    // Ombudsman sees ONLY direct grievances OR Police complaints explicitly forwarded to Ombudsman!
+    const rows = db
+      .prepare(
+        "SELECT * FROM suggestions WHERE type = 'grievance' OR routed_portal = 'ombudsman' ORDER BY id DESC"
+      )
+      .all();
+    res.json({ suggestions: rows });
+    return;
+  }
+  if (user.ministry_slug === 'org-police' || user.ministry_slug === 'ministry-interior') {
+    const rows = db
+      .prepare(
+        `SELECT id, tracking_code, type,
+                CASE WHEN is_anonymous = 1 THEN 'مواطن (سري)' ELSE citizen_name END AS citizen_name,
+                CASE WHEN is_anonymous = 1 THEN 'HIDDEN' ELSE citizen_game_id END AS citizen_game_id,
+                target_entity, subject, details, status, official_response, routed_portal, is_anonymous, pseudonym, police_forward_target, created_at, updated_at
+         FROM suggestions
+         WHERE routed_portal = 'police' OR (police_forward_target IS NOT NULL AND police_forward_target != '')
+         ORDER BY id DESC`
+      )
+      .all();
+    res.json({ suggestions: rows });
+    return;
+  }
+  if (user.ministry_slug === 'org-fbi') {
+    const rows = db
+      .prepare(
+        `SELECT id, tracking_code, type,
+                CASE WHEN is_anonymous = 1 THEN 'مواطن (سري)' ELSE citizen_name END AS citizen_name,
+                CASE WHEN is_anonymous = 1 THEN 'HIDDEN' ELSE citizen_game_id END AS citizen_game_id,
+                target_entity, subject, details, status, official_response, routed_portal, is_anonymous, pseudonym, police_forward_target, created_at, updated_at
+         FROM suggestions
+         WHERE routed_portal = 'fbi'
+         ORDER BY id DESC`
+      )
+      .all();
+    res.json({ suggestions: rows });
+    return;
+  }
+  if ((user.role === 'minister' || user.rank_level === 25) && user.ministry_slug) {
     const rows = db
       .prepare(
         `SELECT id, tracking_code, type,
                 CASE WHEN is_anonymous = 1 THEN 'مواطن (سري)' ELSE citizen_name END AS citizen_name,
                 CASE WHEN is_anonymous = 1 THEN 'HIDDEN' ELSE '***' END AS citizen_game_id,
-                target_entity, subject, details, status, official_response, routed_portal, is_anonymous, pseudonym, created_at, updated_at
+                target_entity, subject, details, status, official_response, routed_portal, is_anonymous, pseudonym, police_forward_target, created_at, updated_at
          FROM suggestions
          WHERE routed_portal = ?
          ORDER BY id DESC`
@@ -2576,14 +5012,14 @@ app.get('/api/admin/suggestions', requireAuth, (req: AuthedRequest, res) => {
     res.json({ suggestions: rows });
     return;
   }
-  res.status(403).json({ error: 'صلاحية حصرية لمؤسسة وسيط المملكة والوزارات المعنية.' });
+  res.status(403).json({ error: 'صلاحية حصرية للجهة المختصة بالطلبات.' });
 });
 
-app.patch('/api/admin/suggestions/:id', requireAuth, (req: AuthedRequest, res) => {
+app.patch('/api/admin/suggestions/:id', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
   const user = req.authUser!;
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM suggestions WHERE id = ?').get(id) as
-    | { id: number; routed_portal: string; tracking_code: string }
+    | { id: number; type: string; routed_portal: string; tracking_code: string }
     | undefined;
 
   if (!existing) {
@@ -2591,9 +5027,19 @@ app.patch('/api/admin/suggestions/:id', requireAuth, (req: AuthedRequest, res) =
     return;
   }
 
+  const isOmbScope = existing.type === 'grievance' || existing.routed_portal === 'ombudsman';
+  const isPoliceStaff =
+    (user.ministry_slug === 'org-police' || user.ministry_slug === 'ministry-interior') &&
+    existing.routed_portal === 'police';
+  const isFbiStaff = user.ministry_slug === 'org-fbi' && existing.routed_portal === 'fbi';
+
   const allowed =
-    canHandleOmbudsman(user) ||
-    (user.role === 'minister' && user.ministry_slug === existing.routed_portal);
+    user.role === 'supreme_admin' ||
+    (canHandleOmbudsman(user) && isOmbScope) ||
+    isPoliceStaff ||
+    isFbiStaff ||
+    ((user.role === 'minister' || user.rank_level === 25) && user.ministry_slug === existing.routed_portal);
+
   if (!allowed) {
     res.status(403).json({ error: 'غير مصرح بتعديل هذا الطلب.' });
     return;
@@ -2619,6 +5065,61 @@ app.patch('/api/admin/suggestions/:id', requireAuth, (req: AuthedRequest, res) =
   });
 
   res.json({ ok: true });
+});
+
+// Exclusive Police Action: Forward complaint to Ombudsman (if grievance) OR FBI
+app.post('/api/portal/police/suggestions/:id/forward', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const isPolice =
+    user.role === 'supreme_admin' ||
+    user.ministry_slug === 'org-police' ||
+    user.ministry_slug === 'ministry-interior';
+
+  if (!isPolice) {
+    res.status(403).json({ error: 'إحالة الشكايات من هذه البوابة حصرية لجهاز الشرطة فقط.' });
+    return;
+  }
+
+  const id = Number(req.params.id);
+  const target = req.body?.target === 'ombudsman' ? 'ombudsman' : req.body?.target === 'fbi' ? 'fbi' : null;
+  const note = cleanStr(req.body?.note, 400);
+
+  if (!Number.isInteger(id) || !target) {
+    res.status(400).json({ error: 'وجهة الإحالة غير صالحة.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id, tracking_code, routed_portal, official_response FROM suggestions WHERE id = ?').get(id) as
+    | { id: number; tracking_code: string; routed_portal: string; official_response: string }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'الشكوى غير موجودة.' });
+    return;
+  }
+
+  const nextPortal = target === 'ombudsman' ? 'ombudsman' : 'fbi';
+  const forwardName =
+    target === 'ombudsman' ? 'مؤسسة وسيط المملكة والحكامة الإدارية' : 'مكتب التحقيقات الفيدرالي - FBI';
+  const nextResp = note || existing.official_response || `تمت الإحالة من الشرطة إلى ${forwardName}.`;
+
+  db.prepare(
+    `UPDATE suggestions
+     SET routed_portal = ?, target_entity = ?, police_forward_target = ?, status = 'under_review', official_response = ?, updated_at = datetime('now')
+     WHERE id = ?`
+  ).run(nextPortal, forwardName, forwardName, nextResp, id);
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: `إحالة شكوى من الشرطة إلى ${forwardName}`,
+    target: existing.tracking_code,
+    newValue: nextPortal,
+    reason: note,
+  });
+
+  res.json({ ok: true, forwardTarget: forwardName });
 });
 
 // Associations: Prime Minister initial review + Ombudsman legal review & temp/final receipts ONLY
@@ -2725,10 +5226,191 @@ app.get('/api/royal-court/overview', requireAuth, requireVerifiedMinistry, (req:
     .all();
 
   const approvedLaws = db
-    .prepare("SELECT * FROM laws WHERE review_stage = 'مصادق عليه' ORDER BY id ASC")
+    .prepare("SELECT * FROM laws WHERE review_stage IN ('رسمي - منشور في الجريدة', 'مصادق عليه') ORDER BY id ASC")
     .all();
 
-  res.json({ royalDecrees, supremeLeadership, approvedLaws });
+  const pendingKingLawsRaw = db
+    .prepare("SELECT * FROM laws WHERE review_stage = 'بانتظار موافقة الملك' ORDER BY id DESC")
+    .all() as Array<Record<string, unknown>>;
+  const pendingKingLaws = pendingKingLawsRaw.map(({ pdf_stored_name, ...rest }) => ({
+    ...rest,
+    has_pdf: Boolean(pdf_stored_name),
+  }));
+
+  const internalTrackLawsRaw = db
+    .prepare(
+      `SELECT * FROM laws
+       WHERE review_stage IN ('بانتظار مراجعة الإدارة', 'مرفوض - مرجع للوزير') OR is_internal_applied = 1
+       ORDER BY id DESC`
+    )
+    .all() as Array<Record<string, unknown>>;
+  const internalTrackLaws = internalTrackLawsRaw.map(({ pdf_stored_name, ...rest }) => ({
+    ...rest,
+    has_pdf: Boolean(pdf_stored_name),
+  }));
+
+  const pendingFamilyParties = db
+    .prepare("SELECT * FROM family_parties WHERE status = 'pending_king' ORDER BY id DESC")
+    .all();
+
+  res.json({
+    royalDecrees,
+    supremeLeadership,
+    approvedLaws,
+    pendingKingLaws,
+    internalTrackLaws,
+    pendingFamilyParties,
+  });
+});
+
+app.patch('/api/royal-court/laws/:id/decision', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (user.role !== 'supreme_admin' && user.rank_level !== 30) {
+    res.status(403).json({ error: 'اعتماد مشاريع القوانين في هذه المرحلة حصري للملك فقط.' });
+    return;
+  }
+  const id = Number(req.params.id);
+  const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+  const note = cleanStr(req.body?.note, 500);
+  if (!Number.isInteger(id) || !decision) {
+    res.status(400).json({ error: 'بيانات القرار غير صالحة.' });
+    return;
+  }
+  const law = db.prepare('SELECT id, title, created_by_user_id FROM laws WHERE id = ?').get(id) as
+    | { id: number; title: string; created_by_user_id: number | null }
+    | undefined;
+  if (!law) {
+    res.status(404).json({ error: 'مشروع القانون غير موجود.' });
+    return;
+  }
+
+  if (decision === 'approve') {
+    db.prepare(
+      "UPDATE laws SET review_stage = 'بانتظار مراجعة الإدارة', reviewer_note = ?, king_approved_at = datetime('now') WHERE id = ?"
+    ).run(note, id);
+  } else {
+    if (!note) {
+      res.status(400).json({ error: 'يرجى كتابة سبب الإرجاع للوزير.' });
+      return;
+    }
+    db.prepare(
+      "UPDATE laws SET review_stage = 'مرفوض - مرجع للوزير', reviewer_note = ? WHERE id = ?"
+    ).run(note, id);
+    if (law.created_by_user_id) {
+      createNotification(law.created_by_user_id, 'إرجاع مشروع قانون من الديوان الملكي', `تم إرجاع "${law.title}": ${note}`);
+    }
+  }
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: decision === 'approve' ? 'موافقة الملك على مشروع قانون وإحالته للإدارة' : 'إرجاع مشروع قانون للوزير',
+    target: law.title,
+    reason: note,
+  });
+
+  res.json({ ok: true });
+});
+
+// Track 2: King + Government apply a delayed or Admin-rejected law/decision INTERNALLY (NOT Official Gazette)
+app.patch('/api/laws/:id/internal-apply', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const allowed =
+    user.role === 'supreme_admin' || [30, 28, 27].includes(user.rank_level);
+  if (!allowed) {
+    res.status(403).json({
+      error: 'تطبيق القرار داخلياً بين الحكومة والمنظمات حصري للملك ورئيس الحكومة ونائبه فقط.',
+    });
+    return;
+  }
+  const id = Number(req.params.id);
+  const enable = req.body?.enable !== false;
+  const law = db.prepare('SELECT id, title, review_stage FROM laws WHERE id = ?').get(id) as
+    | { id: number; title: string; review_stage: string }
+    | undefined;
+  if (!law) {
+    res.status(404).json({ error: 'القانون غير موجود.' });
+    return;
+  }
+  if (['رسمي - منشور في الجريدة', 'مصادق عليه'].includes(law.review_stage)) {
+    res.status(400).json({ error: 'هذا القانون معتمد ومنشور رسمياً بالفعل في الجريدة الرسمية.' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE laws
+     SET is_internal_applied = ?, internal_applied_by = ?, internal_applied_at = CASE WHEN ? = 1 THEN datetime('now') ELSE NULL END
+     WHERE id = ?`
+  ).run(enable ? 1 : 0, enable ? user.full_name : '', enable ? 1 : 0, id);
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: enable
+      ? 'تفعيل القرار داخلياً (داخلي - يطبق بين الحكومة والمنظمات)'
+      : 'إيقاف التطبيق الداخلي للقرار',
+    target: law.title,
+    newValue: enable ? 'داخلي - يطبق بين الحكومة والمنظمات' : law.review_stage,
+  });
+
+  res.json({ ok: true, is_internal_applied: enable ? 1 : 0 });
+});
+
+// King reviews Family Party Founding Request (Step 1: pending_king -> pending_admin or rejected)
+app.patch('/api/royal-court/family-parties/:id/decision', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (user.role !== 'supreme_admin' && user.rank_level !== 30) {
+    res.status(403).json({ error: 'مراجعة طلبات تأسيس الأحزاب في هذه المرحلة حصرية للملك.' });
+    return;
+  }
+  const id = Number(req.params.id);
+  const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+  const reason = cleanStr(req.body?.reason, 400);
+
+  if (!Number.isInteger(id) || !decision) {
+    res.status(400).json({ error: 'القرار غير صالح.' });
+    return;
+  }
+  const party = db.prepare('SELECT id, party_name, family_name, tracking_code FROM family_parties WHERE id = ?').get(id) as
+    | { id: number; party_name: string; family_name: string; tracking_code: string }
+    | undefined;
+  if (!party) {
+    res.status(404).json({ error: 'طلب الحزب غير موجود.' });
+    return;
+  }
+
+  if (decision === 'approve') {
+    db.prepare(
+      `UPDATE family_parties
+       SET status = 'pending_admin', status_label = 'بانتظار مراجعة الإدارة', rejection_reason = '',
+           reviewed_by = ?, king_reviewed_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(user.full_name, id);
+  } else {
+    if (!reason) {
+      res.status(400).json({ error: 'يرجى كتابة سبب الرفض لمقدم الطلب.' });
+      return;
+    }
+    db.prepare(
+      `UPDATE family_parties
+       SET status = 'rejected', status_label = 'مرفوض', rejection_reason = ?,
+           reviewed_by = ?, king_reviewed_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, user.full_name, id);
+  }
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.role === 'supreme_admin' ? 'HIDDEN' : user.game_id,
+    actorRole: user.role,
+    action: decision === 'approve' ? 'موافقة الملك على حزب وإحالته للإدارة' : 'رفض الملك طلب تأسيس حزب',
+    target: `${party.tracking_code} — ${party.party_name} (${party.family_name})`,
+    reason,
+  });
+
+  res.json({ ok: true });
 });
 
 app.post('/api/royal-court/decrees', requireAuth, requireVerifiedMinistry, async (req: AuthedRequest, res) => {
@@ -2817,14 +5499,15 @@ app.patch('/api/king-advisor/laws/:id/stage', requireAuth, requireVerifiedMinist
     return;
   }
   const id = Number(req.params.id);
-  const review_stage = cleanStr(req.body?.review_stage, 40);
+  const review_stage = cleanStr(req.body?.review_stage, 60);
   const reviewer_note = cleanStr(req.body?.reviewer_note, 500);
-  if (!['مسودة', 'قيد المراجعة', 'مصادق عليه'].includes(review_stage)) {
+  if (!['مسودة', 'قيد المراجعة', 'بانتظار موافقة الملك', 'بانتظار مراجعة الإدارة', 'رسمي - منشور في الجريدة', 'مصادق عليه'].includes(review_stage)) {
     res.status(400).json({ error: 'مرحلة المراجعة غير صالحة.' });
     return;
   }
+  const canonicalStage = review_stage === 'مصادق عليه' ? 'رسمي - منشور في الجريدة' : review_stage;
   db.prepare('UPDATE laws SET review_stage = ?, reviewer_note = ? WHERE id = ?').run(
-    review_stage,
+    canonicalStage,
     reviewer_note,
     id
   );
@@ -3120,6 +5803,11 @@ app.get('/api/game-admin/monitor', requireAuth, (req: AuthedRequest, res) => {
     )
     .all(isSup ? 1 : 0);
 
+  const citizens = db.prepare('SELECT * FROM citizens ORDER BY id DESC LIMIT 300').all();
+  const employeeArchive = db.prepare('SELECT * FROM employee_archive ORDER BY id DESC LIMIT 300').all();
+  const dailyUpdates = db.prepare('SELECT * FROM daily_updates ORDER BY id DESC LIMIT 200').all();
+  const citizenDocumentRequests = db.prepare('SELECT * FROM citizen_document_requests ORDER BY id DESC LIMIT 200').all();
+
   res.json({
     auditLogs,
     users,
@@ -3137,6 +5825,10 @@ app.get('/api/game-admin/monitor', requireAuth, (req: AuthedRequest, res) => {
     announcements,
     ministryVerificationRequests,
     ministryJoinRequests,
+    citizens,
+    employeeArchive,
+    dailyUpdates,
+    citizenDocumentRequests,
   });
 });
 
@@ -3202,13 +5894,18 @@ app.get('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (_re
   res.json({ users });
 });
 
-app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
+app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
   const game_id = cleanStr(req.body?.game_id, 30);
   const full_name = cleanStr(req.body?.full_name, 100);
-  const role = cleanStr(req.body?.role, 30) as AppRole;
-  const title = cleanStr(req.body?.title, 100) || 'موظف حكومي';
+  const requestedRole = cleanStr(req.body?.role, 30) as AppRole;
   const ministry_id = req.body?.ministry_id ? Number(req.body.ministry_id) : null;
-  const rank_level = Math.max(1, Math.min(30, Number(req.body?.rank_level) || 1));
+  const resolved = resolveBidirectionalRankTitle({
+    rankLevel: req.body?.rank_level ?? 1,
+    title: cleanStr(req.body?.title, 100),
+    syncMode: req.body?.syncMode === 'by_title' ? 'by_title' : 'by_rank',
+  });
+  const rank_level = resolved.rank_level;
+  const title = resolved.title;
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   const service_hours = Math.max(0, Number(req.body?.service_hours) || 0);
   const badge_tier = cleanStr(req.body?.badge_tier, 30) || 'مبتدئ';
@@ -3219,13 +5916,17 @@ app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (re
     res.status(400).json({ error: 'رقم الهوية والاسم مطلوبان.' });
     return;
   }
+  if (!isValidNumericGameId(game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (Game ID) يجب أن يكون رقماً صحيحاً بدون حروف أو بادئات وهمية.' });
+    return;
+  }
   if (!isEnglishFullName(full_name)) {
     res.status(400).json({
       error: 'يجب كتابة اسم الموظف بالإنجليزية بصيغة FirstName LastName مثال: Nasser NasFar',
     });
     return;
   }
-  if (!['supreme_admin', 'minister', 'employee', 'trainee', 'admin_game', 'merchant'].includes(role)) {
+  if (requestedRole && !['supreme_admin', 'minister', 'employee', 'trainee', 'admin_game', 'merchant'].includes(requestedRole)) {
     res.status(400).json({ error: 'الدور الوظيفي غير صالح.' });
     return;
   }
@@ -3233,6 +5934,13 @@ app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (re
     res.status(400).json({ error: 'كلمة المرور يجب أن لا تقل عن 6 أحرف عند تعيينها مباشرة.' });
     return;
   }
+
+  const role = deriveSingleRankRole(rank_level, {
+    explicitRole:
+      requestedRole === 'supreme_admin' || requestedRole === 'admin_game' || requestedRole === 'merchant'
+        ? requestedRole
+        : undefined,
+  });
 
   const dup = db.prepare('SELECT id FROM users WHERE game_id = ?').get(game_id);
   if (dup) {
@@ -3248,50 +5956,107 @@ app.post('/api/supreme/users', requireAuth, requireRoles(['supreme_admin']), (re
     )
     .run(game_id, full_name, role, title, ministry_id, rank_level, passwordHash, service_hours, badge_tier, is_preassigned, ministry_verified);
 
+  const newUserId = Number(info.lastInsertRowid);
+  const minRow = ministry_id
+    ? (db.prepare('SELECT name FROM ministries WHERE id = ?').get(ministry_id) as { name: string } | undefined)
+    : undefined;
+  recordEmployeeArchiveAndSyncCitizen({
+    gameId: game_id,
+    fullName: full_name,
+    actionType: 'added',
+    ministryId: ministry_id,
+    ministryName: minRow?.name || '',
+    rankLevel: rank_level,
+    title,
+    reason: 'إضافة موظف عبر لوحة Super Admin',
+    recordedBy: req.authUser!.full_name,
+    moveToEmployee: true,
+  });
+
   logAudit({
     actorName: req.authUser!.full_name,
-    actorGameId: req.authUser!.game_id,
+    actorGameId: req.authUser!.id > 0 ? req.authUser!.game_id : 'HIDDEN',
     actorRole: req.authUser!.role,
     action: is_preassigned ? 'تعيين مسبق مباشر لموظف' : 'إضافة موظف مباشر',
     target: `${full_name} (${game_id})`,
     newValue: `${role} · رتبة ${rank_level} · ${title}`,
   });
 
-  res.status(201).json({ user: getUserById(Number(info.lastInsertRowid)) });
+  await pushEmployeeToAppsScript(newUserId);
+  res.status(201).json({ user: getUserById(newUserId) });
 });
 
 app.delete('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
-  if (id === req.authUser!.id) {
-    res.status(400).json({ error: 'لا يمكنك حذف حسابك النشط الحالي.' });
+  if (req.authUser!.id > 0 && id === req.authUser!.id) {
+    res.status(400).json({ error: 'لا يمكنك إنهاء خدمة حسابك النشط الحالي.' });
     return;
   }
-  const existing = db.prepare('SELECT full_name, game_id FROM users WHERE id = ?').get(id) as
-    | { full_name: string; game_id: string }
+  const existing = db
+    .prepare(
+      `SELECT u.full_name, u.game_id, u.ministry_id, u.rank_level, u.title, m.name AS ministry_name
+       FROM users u LEFT JOIN ministries m ON m.id = u.ministry_id WHERE u.id = ?`
+    )
+    .get(id) as
+    | { full_name: string; game_id: string; ministry_id: number | null; rank_level: number; title: string; ministry_name: string | null }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'الموظف غير موجود.' });
     return;
   }
 
-  db.prepare('DELETE FROM whitelist_entries WHERE game_id = ?').run(existing.game_id);
-  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  // Never permanently delete any ID: archive dismissal and move to citizens table
+  db.prepare(
+    "UPDATE users SET status = 'dismissed', ministry_id = NULL, is_preassigned = 0, ministry_verified = 'unassigned' WHERE id = ?"
+  ).run(id);
+  recordEmployeeArchiveAndSyncCitizen({
+    gameId: existing.game_id,
+    fullName: existing.full_name,
+    actionType: 'dismissed',
+    ministryId: existing.ministry_id,
+    ministryName: existing.ministry_name || '',
+    rankLevel: existing.rank_level,
+    title: existing.title,
+    reason: 'إعفاء / نقل إلى سجل المواطنين مع حفظ رقم الهوية والأرشيف',
+    recordedBy: req.authUser!.full_name,
+    moveToCitizen: true,
+  });
 
   logAudit({
     actorName: req.authUser!.full_name,
-    actorGameId: req.authUser!.game_id,
+    actorGameId: req.authUser!.id > 0 ? req.authUser!.game_id : 'HIDDEN',
     actorRole: req.authUser!.role,
-    action: 'حذف موظف من السجل',
+    action: 'أرشفة موظف ونقله لسجل المواطنين (دون حذف الهوية)',
     target: `${existing.full_name} (${existing.game_id})`,
   });
 
-  res.json({ ok: true });
+  res.json({ ok: true, archived: true, message: 'تم أرشفة السجل ونقله إلى جدول المواطنين دون حذف رقم الهوية.' });
 });
 
 app.patch('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin']), async (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
-    | { id: number; full_name: string; game_id: string; role: string; rank_level: number; title: string; status: string; is_preassigned: number; ministry_verified: string }
+    | {
+        id: number;
+        full_name: string;
+        game_id: string;
+        role: AppRole;
+        ministry_id: number | null;
+        rank_level: number;
+        title: string;
+        status: string;
+        admin_notes: string;
+        is_honored: number;
+        honor_citation: string;
+        is_blacklisted: number;
+        service_hours: number;
+        badge_tier: string;
+        is_preassigned: number;
+        ministry_verified: string;
+        pending_ministry_id: number | null;
+        failed_attempts: number;
+        locked_until: string | null;
+      }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'المستخدم غير موجود.' });
@@ -3305,11 +6070,17 @@ app.patch('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin'])
     });
     return;
   }
-  const role = cleanStr(req.body?.role, 30) as AppRole;
-  const title = cleanStr(req.body?.title, 100);
+  const requestedRole = cleanStr(req.body?.role, 30) as AppRole;
   const ministry_id = req.body?.ministry_id ? Number(req.body.ministry_id) : null;
-  const rank_level = Math.max(1, Math.min(30, Number(req.body?.rank_level) || 1));
-  const status = cleanStr(req.body?.status, 30);
+  const resolved = resolveBidirectionalRankTitle({
+    rankLevel: req.body?.rank_level,
+    title: cleanStr(req.body?.title, 100),
+    syncMode: req.body?.syncMode === 'by_title' || req.body?.syncMode === 'by_rank' ? req.body.syncMode : 'auto',
+    currentRankLevel: existing.rank_level,
+    currentTitle: existing.title,
+  });
+  const rank_level = resolved.rank_level;
+  const status = normalizeStatusCode(req.body?.status) || cleanStr(req.body?.status, 30);
   const admin_notes = cleanStr(req.body?.admin_notes, 500);
   const is_honored = req.body?.is_honored ? 1 : 0;
   const honor_citation = cleanStr(req.body?.honor_citation, 400);
@@ -3317,31 +6088,45 @@ app.patch('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin'])
   const service_hours = Math.max(0, Number(req.body?.service_hours) || 0);
   const badge_tier = cleanStr(req.body?.badge_tier, 30) || 'مبتدئ';
   const unlock = Boolean(req.body?.unlock);
-  const is_preassigned = typeof req.body?.is_preassigned === 'boolean' ? (req.body.is_preassigned && ministry_id ? 1 : 0) : existing.is_preassigned;
+  const is_preassigned = ministry_id ? (typeof req.body?.is_preassigned === 'boolean' ? (req.body.is_preassigned ? 1 : 0) : 1) : 0;
   const ministry_verified =
     typeof req.body?.ministry_verified === 'string' &&
     ['unassigned', 'pending', 'approved', 'rejected'].includes(req.body.ministry_verified)
-      ? req.body.ministry_verified
+      ? ministry_id ? req.body.ministry_verified : 'unassigned'
       : is_preassigned && ministry_id
       ? 'approved'
-      : existing.ministry_verified;
+      : 'unassigned';
   const reason = cleanStr(req.body?.reason, 300) || 'تحديث إداري من لوحة Super Admin';
 
-  if (!['supreme_admin', 'minister', 'employee', 'trainee', 'admin_game', 'merchant'].includes(role)) {
+  if (requestedRole && !['supreme_admin', 'minister', 'employee', 'trainee', 'admin_game', 'merchant'].includes(requestedRole)) {
     res.status(400).json({ error: 'الدور الوظيفي غير صالح.' });
     return;
   }
-  if (!['active', 'suspended', 'resigned', 'dismissed'].includes(status)) {
+  if (!['active', 'inactive', 'suspended', 'resigned', 'dismissed'].includes(status)) {
     res.status(400).json({ error: 'حالة الحساب غير صالحة.' });
     return;
   }
 
-  let finalTitle = title;
+  if (
+    status !== 'active' &&
+    (existing.id === req.authUser!.id ||
+      existing.game_id === req.authUser!.game_id ||
+      existing.role === 'supreme_admin')
+  ) {
+    res.status(400).json({ error: 'لا يمكنك تعطيل حسابك' });
+    return;
+  }
+
+  const role = deriveSingleRankRole(rank_level, {
+    explicitRole:
+      requestedRole === 'supreme_admin' || requestedRole === 'admin_game' || requestedRole === 'merchant'
+        ? requestedRole
+        : undefined,
+  });
+
+  let finalTitle = existing.game_id === '311302' && rank_level === 26 ? 'وسيط المملكة' : resolved.title;
   if (rank_level === 29 && existing.rank_level !== 29) {
     setSetting('king_advisor_unlocked', '1');
-    if (title.includes('وسيط')) {
-      finalTitle = 'مستشار الملك للشؤون التشريعية والقانونية والوساطة';
-    }
   }
 
   db.prepare(
@@ -3374,9 +6159,78 @@ app.patch('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin'])
     id
   );
 
+  const syncResult = await pushEmployeeToAppsScript(id, {
+    field: 'full_update',
+    value: STATUS_AR_MAP[status] || status,
+  });
+  if (syncResult.configured && !syncResult.ok) {
+    db.prepare(
+      `UPDATE users
+       SET full_name = ?, role = ?, title = ?, ministry_id = ?, rank_level = ?, status = ?, admin_notes = ?,
+           is_honored = ?, honor_citation = ?, is_blacklisted = ?, service_hours = ?, badge_tier = ?,
+           is_preassigned = ?, ministry_verified = ?, pending_ministry_id = ?, failed_attempts = ?, locked_until = ?
+       WHERE id = ?`
+    ).run(
+      existing.full_name,
+      existing.role,
+      existing.title,
+      existing.ministry_id,
+      existing.rank_level,
+      existing.status,
+      existing.admin_notes,
+      existing.is_honored,
+      existing.honor_citation,
+      existing.is_blacklisted,
+      existing.service_hours,
+      existing.badge_tier,
+      existing.is_preassigned,
+      existing.ministry_verified,
+      existing.pending_ministry_id,
+      existing.failed_attempts,
+      existing.locked_until,
+      id
+    );
+    res.status(502).json({ error: syncResult.message, syncResult });
+    return;
+  }
+
+  if (existing.status === 'active' && status !== 'active') {
+    const minRow = existing.ministry_id
+      ? (db.prepare('SELECT name FROM ministries WHERE id = ?').get(existing.ministry_id) as { name: string } | undefined)
+      : undefined;
+    recordEmployeeArchiveAndSyncCitizen({
+      gameId: existing.game_id,
+      fullName: full_name,
+      actionType: status === 'resigned' ? 'resigned' : status === 'dismissed' ? 'dismissed' : 'departed',
+      ministryId: existing.ministry_id,
+      ministryName: minRow?.name || '',
+      rankLevel: rank_level,
+      title: finalTitle,
+      reason,
+      recordedBy: req.authUser!.full_name,
+      moveToCitizen: true,
+    });
+  } else if (existing.status !== 'active' && status === 'active') {
+    const minRow = ministry_id
+      ? (db.prepare('SELECT name FROM ministries WHERE id = ?').get(ministry_id) as { name: string } | undefined)
+      : undefined;
+    recordEmployeeArchiveAndSyncCitizen({
+      gameId: existing.game_id,
+      fullName: full_name,
+      actionType: 'returned',
+      ministryId: ministry_id,
+      ministryName: minRow?.name || '',
+      rankLevel: rank_level,
+      title: finalTitle,
+      reason: reason || 'عودة للخدمة النشطة',
+      recordedBy: req.authUser!.full_name,
+      moveToEmployee: true,
+    });
+  }
+
   logAudit({
     actorName: req.authUser!.full_name,
-    actorGameId: req.authUser!.game_id,
+    actorGameId: req.authUser!.id > 0 ? req.authUser!.game_id : 'HIDDEN',
     actorRole: req.authUser!.role,
     action: 'تعديل صلاحيات / رتبة / ملف موظف',
     target: `${full_name} (${existing.game_id})`,
@@ -3385,19 +6239,21 @@ app.patch('/api/supreme/users/:id', requireAuth, requireRoles(['supreme_admin'])
     reason,
   });
 
-  if (rank_level > existing.rank_level) {
+  if (rank_level !== existing.rank_level) {
     createNotification(
       id,
-      'قرار ترقية وتحديث منصب',
-      `تمت ترقيتك إلى الرتبة ${rank_level} وتكليفك بمنصب (${finalTitle}).`
+      rank_level > existing.rank_level ? 'قرار ترقية وتحديث منصب' : 'قرار تعديل الرتبة والصلاحيات',
+      `تم تحديث رتبتك إلى الرتبة ${rank_level} وتكليفك بمنصب (${finalTitle}).`
     );
-    await sendDiscordWebhook(
-      'قرار ترقية حكومي جديد',
-      `يرقى **${full_name}** من الرتبة **${existing.rank_level}** إلى الرتبة **${rank_level}** بمنصب **${finalTitle}**.`
-    );
+    if (rank_level > existing.rank_level) {
+      await sendDiscordWebhook(
+        'قرار ترقية حكومي جديد',
+        `يرقى **${full_name}** من الرتبة **${existing.rank_level}** إلى الرتبة **${rank_level}** بمنصب **${finalTitle}**.`
+      );
+    }
   }
 
-  res.json({ user: getUserById(id) });
+  res.json({ user: getUserById(id), syncResult });
 });
 
 app.get('/api/supreme/all-tables', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
@@ -3505,6 +6361,7 @@ app.post('/api/supreme/ministries', requireAuth, requireRoles(['supreme_admin'])
     : 'service';
   const leader_title = cleanStr(req.body?.leader_title, 80) || 'وزير';
   const leader_name = cleanStr(req.body?.leader_name, 100);
+  const icon_url = sanitizeSafeMediaUrl(req.body?.icon_url);
   const description = cleanStr(req.body?.description, 500);
   const accepting_trainees = req.body?.accepting_trainees ? 1 : 0;
 
@@ -3519,10 +6376,10 @@ app.post('/api/supreme/ministries', requireAuth, requireRoles(['supreme_admin'])
 
   const info = db
     .prepare(
-      `INSERT INTO ministries (slug, name, category, leader_title, leader_name, description, accepting_trainees, display_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 50)`
+      `INSERT INTO ministries (slug, name, category, leader_title, leader_name, icon_url, description, accepting_trainees, display_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 50)`
     )
-    .run(slug, name, category, leader_title, leader_name, description, accepting_trainees);
+    .run(slug, name, category, leader_title, leader_name, icon_url, description, accepting_trainees);
 
   const minId = Number(info.lastInsertRowid);
   db.prepare(
@@ -3545,7 +6402,7 @@ app.post('/api/supreme/ministries', requireAuth, requireRoles(['supreme_admin'])
 app.patch('/api/supreme/ministries/:id', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
   const id = Number(req.params.id);
   const existing = db.prepare('SELECT * FROM ministries WHERE id = ?').get(id) as
-    | { id: number; name: string; category: string; leader_title: string; leader_name: string; description: string; accepting_trainees: number }
+    | { id: number; name: string; category: string; leader_title: string; leader_name: string; icon_url?: string; description: string; accepting_trainees: number }
     | undefined;
   if (!existing) {
     res.status(404).json({ error: 'الوزارة غير موجودة.' });
@@ -3554,6 +6411,7 @@ app.patch('/api/supreme/ministries/:id', requireAuth, requireRoles(['supreme_adm
   const name = cleanStr(req.body?.name, 120) || existing.name;
   const leader_title = cleanStr(req.body?.leader_title, 80) || existing.leader_title;
   const leader_name = typeof req.body?.leader_name === 'string' ? cleanStr(req.body.leader_name, 100) : existing.leader_name;
+  const icon_url = typeof req.body?.icon_url === 'string' ? sanitizeSafeMediaUrl(req.body.icon_url) : existing.icon_url || '';
   const description = cleanStr(req.body?.description, 500) || existing.description;
   const accepting_trainees = typeof req.body?.accepting_trainees === 'boolean' ? (req.body.accepting_trainees ? 1 : 0) : existing.accepting_trainees;
 
@@ -3563,8 +6421,8 @@ app.patch('/api/supreme/ministries/:id', requireAuth, requireRoles(['supreme_adm
   }
 
   db.prepare(
-    'UPDATE ministries SET name = ?, leader_title = ?, leader_name = ?, description = ?, accepting_trainees = ? WHERE id = ?'
-  ).run(name, leader_title, leader_name, description, accepting_trainees, id);
+    'UPDATE ministries SET name = ?, leader_title = ?, leader_name = ?, icon_url = ?, description = ?, accepting_trainees = ? WHERE id = ?'
+  ).run(name, leader_title, leader_name, icon_url, description, accepting_trainees, id);
 
   logAudit({
     actorName: req.authUser!.full_name,
@@ -3673,7 +6531,7 @@ app.post('/api/supreme/decrees', requireAuth, requireRoles(['supreme_admin']), a
       `INSERT INTO decrees (decree_number, title, category, issuing_authority, summary, content, is_urgent, is_royal, is_valid, created_by_id)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
     )
-    .run(decree_number, title, category, issuing_authority, summary, content, is_urgent, is_royal, req.authUser!.id);
+    .run(decree_number, title, category, issuing_authority, summary, content, is_urgent, is_royal, safeActorId(req.authUser!.id));
 
   logAudit({
     actorName: req.authUser!.full_name,
@@ -3738,9 +6596,20 @@ app.post('/api/supreme/laws', requireAuth, requireRoles(['supreme_admin']), (req
   const summary = cleanStr(req.body?.summary, 400);
   const content = cleanStr(req.body?.content, 12000);
   const published_at = cleanStr(req.body?.published_at, 30) || new Date().toISOString().slice(0, 10);
-  const review_stage = ['مسودة', 'قيد المراجعة', 'مصادق عليه'].includes(req.body?.review_stage)
-    ? req.body.review_stage
-    : 'مصادق عليه';
+  const review_stageRaw = cleanStr(req.body?.review_stage, 60);
+  const review_stage = [
+    'مسودة',
+    'قيد المراجعة',
+    'بانتظار موافقة الملك',
+    'بانتظار مراجعة الإدارة',
+    'مرفوض - مرجع للوزير',
+    'رسمي - منشور في الجريدة',
+    'مصادق عليه',
+  ].includes(review_stageRaw)
+    ? review_stageRaw === 'مصادق عليه'
+      ? 'رسمي - منشور في الجريدة'
+      : review_stageRaw
+    : 'رسمي - منشور في الجريدة';
 
   const pdfBase64 = typeof req.body?.pdfBase64 === 'string' ? req.body.pdfBase64.trim() : '';
   const pdfFilename = cleanStr(req.body?.pdfFilename, 140) || `${code_number}.pdf`;
@@ -3971,7 +6840,7 @@ app.post('/api/supreme/import-csv', requireAuth, requireRoles(['supreme_admin'])
         const mRow = ministryHint
           ? allMinistries.find((m) => m.slug === ministryHint || m.name.trim() === ministryHint)
           : undefined;
-        const status = ['active', 'suspended', 'resigned', 'dismissed'].includes(r.status) ? r.status : 'active';
+        const status = normalizeStatusCode(r.status) || (['active', 'inactive', 'suspended', 'resigned', 'dismissed'].includes(r.status) ? r.status : 'active');
         const isPreassigned = r.is_preassigned === '0' ? 0 : 1;
         const verifiedState = mRow ? 'approved' : 'unassigned';
 
@@ -4090,13 +6959,358 @@ app.get('/api/supreme/backup', requireAuth, requireRoles(['supreme_admin']), (_r
 });
 
 // ============================================================================
+// PROMPT 6 WORKFLOWS: MINISTER SEAL/SIGNATURE, MINISTER LAWS, ADMIN LAW REVIEW,
+// DAILY MINISTRY UPDATES, 3-TABLE ARCHIVE & CITIZEN DOCUMENTS
+// ============================================================================
+
+app.post('/api/minister/seal-signature', requireAuth, requireVerifiedMinistry, (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (user.role !== 'minister' && user.role !== 'supreme_admin' && user.rank_level < 25) {
+    res.status(403).json({ error: 'رفع الختم والتوقيع الرسمي متاح للوزراء والقادة المعتمدين فقط.' });
+    return;
+  }
+  const custom_seal_url =
+    typeof req.body?.custom_seal_url === 'string'
+      ? req.body.custom_seal_url.trim() === ''
+        ? ''
+        : sanitizeSafeMediaUrl(req.body.custom_seal_url)
+      : user.custom_seal_url || '';
+  const custom_signature_url =
+    typeof req.body?.custom_signature_url === 'string'
+      ? req.body.custom_signature_url.trim() === ''
+        ? ''
+        : sanitizeSafeMediaUrl(req.body.custom_signature_url)
+      : user.custom_signature_url || '';
+
+  if (user.id > 0) {
+    db.prepare('UPDATE users SET custom_seal_url = ?, custom_signature_url = ? WHERE id = ?').run(
+      custom_seal_url,
+      custom_signature_url,
+      user.id
+    );
+  }
+  res.json({ ok: true, user: user.id > 0 ? getUserById(user.id) : user });
+});
+
+app.get('/api/minister/laws', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const rows = (
+    user.role === 'supreme_admin'
+      ? db.prepare('SELECT * FROM laws ORDER BY id DESC').all()
+      : db
+          .prepare('SELECT * FROM laws WHERE created_by_ministry_id = ? OR created_by_user_id = ? ORDER BY id DESC')
+          .all(user.ministry_id ?? -1, user.id)
+  ) as Array<Record<string, unknown>>;
+
+  res.json({
+    laws: rows.map(({ pdf_stored_name, ...rest }) => ({
+      ...rest,
+      has_pdf: Boolean(pdf_stored_name),
+    })),
+  });
+});
+
+app.post('/api/minister/laws', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  if (user.rank_level === 25 && user.role !== 'supreme_admin') {
+    res.status(403).json({ error: 'إصدار مشاريع القوانين حصري للوزير.' });
+    return;
+  }
+  const title = cleanStr(req.body?.title, 180);
+  const rawCat = cleanStr(req.body?.category, 80);
+  const category = (OFFICIAL_LAW_CATEGORIES as readonly string[]).includes(rawCat)
+    ? rawCat
+    : OFFICIAL_LAW_CATEGORIES[0];
+  const version = cleanStr(req.body?.version, 20) || '1.0';
+  const summary = cleanStr(req.body?.summary, 400) || title;
+  const content = cleanStr(req.body?.content, 12000);
+  if (!title || !content) {
+    res.status(400).json({ error: 'عنوان القانون ونصه مطلوبان.' });
+    return;
+  }
+  const code_number = makeTrackingCode('LAW');
+  const published_at = new Date().toISOString().slice(0, 10);
+  const info = db
+    .prepare(
+      `INSERT INTO laws (code_number, title, category, version, summary, content, review_stage, created_by_ministry_id, created_by_user_id, created_by_name, published_at)
+       VALUES (?, ?, ?, ?, ?, ?, 'بانتظار موافقة الملك', ?, ?, ?, ?)`
+    )
+    .run(code_number, title, category, version, summary, content, user.ministry_id, safeActorId(user.id), user.full_name, published_at);
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.game_id,
+    actorRole: user.role,
+    action: 'إصدار مشروع قانون وإحالته للملك',
+    target: `${code_number} — ${title}`,
+  });
+
+  const created = db.prepare('SELECT * FROM laws WHERE id = ?').get(Number(info.lastInsertRowid)) as Record<string, unknown>;
+  res.status(201).json({ law: created });
+});
+
+app.put('/api/minister/laws/:id', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const id = Number(req.params.id);
+  const existing = db.prepare('SELECT * FROM laws WHERE id = ?').get(id) as
+    | { id: number; created_by_ministry_id: number | null; created_by_user_id: number | null; title: string; summary: string; content: string; category: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'مشروع القانون غير موجود.' });
+    return;
+  }
+  if (
+    user.role !== 'supreme_admin' &&
+    existing.created_by_ministry_id !== user.ministry_id &&
+    existing.created_by_user_id !== user.id
+  ) {
+    res.status(403).json({ error: 'غير مصرح لك بتعديل مشروع قانون لجهة أخرى.' });
+    return;
+  }
+  const title = cleanStr(req.body?.title, 180) || existing.title;
+  const summary = cleanStr(req.body?.summary, 400) || existing.summary;
+  const content = cleanStr(req.body?.content, 12000) || existing.content;
+  const rawCat = cleanStr(req.body?.category, 80);
+  const category = (OFFICIAL_LAW_CATEGORIES as readonly string[]).includes(rawCat) ? rawCat : existing.category;
+
+  db.prepare(
+    "UPDATE laws SET title = ?, category = ?, summary = ?, content = ?, review_stage = 'بانتظار موافقة الملك', reviewer_note = '' WHERE id = ?"
+  ).run(title, category, summary, content, id);
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.game_id,
+    actorRole: user.role,
+    action: 'تعديل وإعادة رفع مشروع قانون للملك',
+    target: title,
+  });
+
+  res.json({ ok: true });
+});
+
+app.patch('/api/supreme/laws/:id/decision', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+  const note = cleanStr(req.body?.note, 500);
+  if (!Number.isInteger(id) || !decision) {
+    res.status(400).json({ error: 'قرار المراجعة غير صالح.' });
+    return;
+  }
+  const law = db.prepare('SELECT id, title, created_by_user_id FROM laws WHERE id = ?').get(id) as
+    | { id: number; title: string; created_by_user_id: number | null }
+    | undefined;
+  if (!law) {
+    res.status(404).json({ error: 'القانون غير موجود.' });
+    return;
+  }
+  if (decision === 'approve') {
+    db.prepare(
+      "UPDATE laws SET review_stage = 'رسمي - منشور في الجريدة', is_internal_applied = 0, reviewer_note = ?, admin_reviewed_at = datetime('now'), published_at = date('now') WHERE id = ?"
+    ).run(note, id);
+    if (law.created_by_user_id) {
+      createNotification(law.created_by_user_id, 'اعتماد ونشر القانون في الجريدة الرسمية', `تمت الموافقة النهائية ونشر "${law.title}" (رسمي - منشور في الجريدة).`);
+    }
+  } else {
+    if (!note) {
+      res.status(400).json({ error: 'يرجى كتابة سبب الرفض ليُعاد القانون إلى الوزير.' });
+      return;
+    }
+    db.prepare(
+      "UPDATE laws SET review_stage = 'مرفوض - مرجع للوزير', reviewer_note = ?, admin_reviewed_at = datetime('now') WHERE id = ?"
+    ).run(note, id);
+    if (law.created_by_user_id) {
+      createNotification(law.created_by_user_id, 'إرجاع مشروع قانون من الإدارة', `تم إرجاع "${law.title}" مع السبب: ${note}`);
+    }
+  }
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: 'supreme_admin',
+    action: decision === 'approve' ? 'موافقة الإدارة ونشر قانون في الجريدة الرسمية' : 'رفض الإدارة وإرجاع القانون للوزير',
+    target: law.title,
+    reason: note,
+  });
+
+  res.json({ ok: true });
+});
+
+// Administration Review for Family Parties (Step 2: pending_admin -> approved or rejected)
+app.get('/api/supreme/family-parties', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
+  const parties = db.prepare('SELECT * FROM family_parties ORDER BY id DESC').all();
+  res.json({ parties });
+});
+
+app.patch('/api/supreme/family-parties/:id/decision', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const decision = req.body?.decision === 'approve' ? 'approve' : req.body?.decision === 'reject' ? 'reject' : null;
+  const reason = cleanStr(req.body?.reason, 400);
+
+  if (!Number.isInteger(id) || !decision) {
+    res.status(400).json({ error: 'قرار غير صالح.' });
+    return;
+  }
+  const party = db.prepare('SELECT id, party_name, family_name, tracking_code FROM family_parties WHERE id = ?').get(id) as
+    | { id: number; party_name: string; family_name: string; tracking_code: string }
+    | undefined;
+  if (!party) {
+    res.status(404).json({ error: 'الطلب غير موجود.' });
+    return;
+  }
+
+  if (decision === 'approve') {
+    db.prepare(
+      `UPDATE family_parties
+       SET status = 'approved', status_label = 'معتمد', rejection_reason = '',
+           reviewed_by = ?, admin_reviewed_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(req.authUser!.full_name, id);
+  } else {
+    if (!reason) {
+      res.status(400).json({ error: 'يرجى كتابة سبب الرفض ليظهر للمواطن عند التتبع.' });
+      return;
+    }
+    db.prepare(
+      `UPDATE family_parties
+       SET status = 'rejected', status_label = 'مرفوض', rejection_reason = ?,
+           reviewed_by = ?, admin_reviewed_at = datetime('now'), updated_at = datetime('now')
+       WHERE id = ?`
+    ).run(reason, req.authUser!.full_name, id);
+  }
+
+  logAudit({
+    actorName: req.authUser!.full_name,
+    actorGameId: 'HIDDEN',
+    actorRole: 'supreme_admin',
+    action: decision === 'approve' ? 'اعتماد الإدارة النهائي لحزب العائلة' : 'رفض الإدارة طلب تأسيس حزب',
+    target: `${party.tracking_code} — ${party.party_name} (${party.family_name})`,
+    reason,
+  });
+
+  res.json({ ok: true });
+});
+
+app.get('/api/ministry/daily-updates', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const updates =
+    user.role === 'supreme_admin'
+      ? db.prepare('SELECT * FROM daily_updates ORDER BY id DESC LIMIT 100').all()
+      : db.prepare('SELECT * FROM daily_updates WHERE ministry_id = ? ORDER BY id DESC LIMIT 100').all(user.ministry_id ?? -1);
+  const archive =
+    user.role === 'supreme_admin'
+      ? db.prepare('SELECT * FROM employee_archive ORDER BY id DESC LIMIT 100').all()
+      : db.prepare('SELECT * FROM employee_archive WHERE ministry_id = ? ORDER BY id DESC LIMIT 100').all(user.ministry_id ?? -1);
+  res.json({ updates, archive });
+});
+
+app.post('/api/ministry/daily-updates', requireAuth, requireVerifiedMinistry, requireRoles(['minister', 'supreme_admin']), (req: AuthedRequest, res) => {
+  const user = req.authUser!;
+  const action_type = cleanStr(req.body?.action_type, 30);
+  if (!['added', 'departed', 'dismissed', 'resigned', 'promoted'].includes(action_type)) {
+    res.status(400).json({ error: 'نوع التحديث اليومي غير صالح.' });
+    return;
+  }
+  const target_game_id = cleanStr(req.body?.target_game_id, 30);
+  const target_full_name = cleanStr(req.body?.target_full_name, 100);
+  const new_rank = req.body?.new_rank ? Math.max(1, Math.min(25, Number(req.body.new_rank))) : null;
+  const new_title = cleanStr(req.body?.new_title, 100);
+  const notes = cleanStr(req.body?.notes, 400);
+  const ministryId = user.role === 'supreme_admin' && req.body?.ministry_id ? Number(req.body.ministry_id) : user.ministry_id;
+
+  if (!isValidNumericGameId(target_game_id)) {
+    res.status(400).json({ error: 'رقم الهوية (ID) يجب أن يكون رقماً صحيحاً بدون حروف أو أصفار بادئة.' });
+    return;
+  }
+  if (!target_full_name || !isEnglishFullName(target_full_name)) {
+    res.status(400).json({ error: 'يجب كتابة الاسم بالإنجليزية بصيغة FirstName LastName.' });
+    return;
+  }
+
+  const minRow = ministryId
+    ? (db.prepare('SELECT id, name FROM ministries WHERE id = ?').get(ministryId) as { id: number; name: string } | undefined)
+    : undefined;
+
+  const info = db
+    .prepare(
+      `INSERT INTO daily_updates (ministry_id, ministry_name, submitted_by_user_id, submitted_by_name, action_type, target_game_id, target_full_name, new_rank, new_title, notes)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      minRow?.id ?? null,
+      minRow?.name ?? (user.ministry_name || 'الحكومة'),
+      safeActorId(user.id),
+      user.full_name,
+      action_type,
+      target_game_id,
+      target_full_name,
+      new_rank,
+      new_title,
+      notes
+    );
+
+  logAudit({
+    actorName: user.full_name,
+    actorGameId: user.game_id,
+    actorRole: user.role,
+    action: `رفع تحديث يومي (${action_type})`,
+    target: `${target_full_name} (${target_game_id})`,
+    reason: notes,
+  });
+
+  const created = db.prepare('SELECT * FROM daily_updates WHERE id = ?').get(Number(info.lastInsertRowid));
+  res.status(201).json({ update: created });
+});
+
+app.get('/api/admin/daily-archive', requireAuth, requireRoles(['supreme_admin']), (_req, res) => {
+  const pendingUpdates = db
+    .prepare("SELECT * FROM daily_updates WHERE status = 'pending' ORDER BY id ASC")
+    .all();
+  const recentAppliedUpdates = db
+    .prepare("SELECT * FROM daily_updates WHERE status != 'pending' ORDER BY id DESC LIMIT 100")
+    .all();
+  const citizens = db.prepare('SELECT * FROM citizens ORDER BY id DESC LIMIT 400').all();
+  const archive = db.prepare('SELECT * FROM employee_archive ORDER BY id DESC LIMIT 400').all();
+  const citizenDocumentRequests = db.prepare('SELECT * FROM citizen_document_requests ORDER BY id DESC LIMIT 200').all();
+  res.json({ pendingUpdates, recentAppliedUpdates, citizens, archive, citizenDocumentRequests });
+});
+
+app.post('/api/admin/daily-updates/apply-midnight', requireAuth, requireRoles(['supreme_admin']), (req: AuthedRequest, res) => {
+  const result = applyPendingDailyUpdates(req.authUser!.full_name);
+  setSetting('last_midnight_apply_date', new Date().toISOString().slice(0, 10));
+  res.json({ ok: true, ...result });
+});
+
+app.patch('/api/portal/citizen-documents/:id', requireAuth, requireRoles(['supreme_admin', 'minister']), (req: AuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const status = cleanStr(req.body?.status, 30);
+  const official_note = cleanStr(req.body?.official_note, 500);
+  if (!['pending', 'under_review', 'approved', 'rejected', 'issued'].includes(status)) {
+    res.status(400).json({ error: 'حالة الطلب غير صالحة.' });
+    return;
+  }
+  db.prepare("UPDATE citizen_document_requests SET status = ?, official_note = ?, updated_at = datetime('now') WHERE id = ?").run(
+    status,
+    official_note,
+    id
+  );
+  res.json({ ok: true });
+});
+
+app.use('/api', (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  const message = err instanceof Error ? err.message : 'خطأ داخلي في الخادم.';
+  if (!res.headersSent) {
+    res.status(500).json({ error: message });
+  }
+});
+
+// ============================================================================
 // VITE DEV MIDDLEWARE / PRODUCTION STATIC SERVING
 // ============================================================================
 
 async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -4109,6 +7323,22 @@ async function startServer() {
       });
     }
   }
+
+  // Automatic midnight daily updates processor (checks every 60 seconds at 00:00-00:05)
+  setInterval(() => {
+    try {
+      const now = new Date();
+      if (now.getHours() === 0 && now.getMinutes() < 5) {
+        const todayStr = now.toISOString().slice(0, 10);
+        if (getSetting('last_midnight_apply_date', '') !== todayStr) {
+          applyPendingDailyUpdates('النظام الآلي (منتصف الليل 12:00)');
+          setSetting('last_midnight_apply_date', todayStr);
+        }
+      }
+    } catch {
+      // non-blocking midnight sweep
+    }
+  }, 60_000);
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`RP GRAND KSA1 Government Portal running on port ${PORT}`);

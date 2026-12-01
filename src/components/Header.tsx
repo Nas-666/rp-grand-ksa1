@@ -29,10 +29,12 @@ export function Header({
 
   const navItems = [
     { id: 'hero', label: 'الرئيسية' },
+    { id: 'organizations', label: 'منظمات الدولة' },
+    { id: 'citizen-space', label: 'فضاء المواطن' },
     { id: 'decrees', label: 'القرارات والمراسيم' },
-    { id: 'legislation', label: 'التشريعات والجمعيات' },
-    { id: 'ministries', label: 'الوزارات والرتب' },
-    { id: 'market', label: 'السوق والتظلمات' },
+    { id: 'ranks', label: 'الرتب والشرف' },
+    { id: 'market', label: 'سوق التجار' },
+    { id: 'suggestions', label: 'الشكاوى والتظلمات' },
   ];
 
   const handleNavClick = (id: string) => {
@@ -57,7 +59,7 @@ export function Header({
           {!emblemBroken ? (
             <img
               src={GOV_EMBLEM_SRC}
-              alt="شعار منظمة الحكومة RP GRAND KSA1"
+              alt="RP GRAND KSA1"
               onError={() => setEmblemBroken(true)}
               className="h-11 w-11 object-contain bg-transparent shrink-0"
             />
@@ -71,8 +73,8 @@ export function Header({
           </span>
         </button>
 
-        {/* Zone 2: 5 concise single-line nav links */}
-        <nav className="hidden lg:flex items-center gap-7 text-sm font-medium text-neutral-300">
+        {/* Zone 2: Concise single-line nav links */}
+        <nav className="hidden lg:flex items-center gap-6 text-sm font-medium text-neutral-300">
           {navItems.map((item) => (
             <button
               key={item.id}
@@ -101,7 +103,7 @@ export function Header({
               onClick={onOpenAuth}
               className="px-4 py-2 text-xs font-semibold text-white bg-[#6D28D9] hover:bg-[#7C3AED] border border-[#D4AF37]/45 rounded-lg transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#D4AF37]"
             >
-              بوابة الدخول الحكومي
+              بوابة دخول الحكومة
             </button>
           )}
 

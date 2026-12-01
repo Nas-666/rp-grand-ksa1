@@ -168,7 +168,7 @@ export function AuthGate({ onSuccess, onBackHome }: AuthGateProps) {
           <div className="space-y-5">
             <img
               src={GOV_EMBLEM_SRC}
-              alt="شعار منظمة الحكومة RP GRAND KSA1"
+              alt="RP GRAND KSA1"
               className="h-16 w-16 object-contain bg-transparent"
             />
             <div className="space-y-2">

@@ -1,43 +1,61 @@
-import { useCallback, useEffect, useState } from 'react';
-import { BookOpen, CheckCircle2, Lock, Scale, ShieldCheck, XCircle } from 'lucide-react';
+import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { BookOpen, FileText, Lock, Plus, Scale } from 'lucide-react';
 import { apiRequest } from '../api.ts';
-import type { Association, AuthUser, Law, MinistryVerificationRequest, Suggestion } from '../types.ts';
+import {
+  type Association,
+  type AuthUser,
+  type Law,
+  type Ministry,
+  type SpecializationRecord,
+  type Suggestion,
+  formatDateAr,
+} from '../types.ts';
+import { EntityDocumentsPanel } from './EntityDocumentsPanel.tsx';
 
 interface KingAdvisorPortalProps {
   authUser: AuthUser;
+  ministries: Ministry[];
   onRefreshPublic: () => void;
 }
 
-export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPortalProps) {
+export function KingAdvisorPortal({ authUser, ministries, onRefreshPublic }: KingAdvisorPortalProps) {
   const [locked, setLocked] = useState(false);
   const [laws, setLaws] = useState<Law[]>([]);
   const [grievances, setGrievances] = useState<Suggestion[]>([]);
   const [associations, setAssociations] = useState<Association[]>([]);
-  const [verifications, setVerifications] = useState<MinistryVerificationRequest[]>([]);
+  const [advisories, setAdvisories] = useState<SpecializationRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+
+  const [advTitle, setAdvTitle] = useState('');
+  const [advDetails, setAdvDetails] = useState('');
+  const [advPriority, setAdvPriority] = useState<'عادي' | 'مهم' | 'عاجل'>('مهم');
+
+  const advisorMinistry = ministries.find((m) => m.slug === 'king-advisor');
 
   const loadWorkspace = useCallback(async () => {
     setLoading(true);
     setError('');
     try {
-      const [res, verRes] = await Promise.all([
+      const [res, recRes] = await Promise.all([
         apiRequest<{
           unlocked: boolean;
           laws: Law[];
           grievances: Suggestion[];
           legalAssociations: Association[];
         }>('/api/king-advisor/workspace'),
-        apiRequest<{ requests: MinistryVerificationRequest[] }>('/api/portal/ministry-verifications').catch(
-          () => ({ requests: [] }),
-        ),
+        apiRequest<{ records: SpecializationRecord[] }>(
+          `/api/portal/specialization-records?specialization_key=advisory${
+            advisorMinistry ? `&ministry_id=${advisorMinistry.id}` : ''
+          }`
+        ).catch(() => ({ records: [] })),
       ]);
       setLocked(false);
       setLaws(res.laws);
       setGrievances(res.grievances);
       setAssociations(res.legalAssociations);
-      setVerifications(verRes.requests || []);
+      setAdvisories(recRes.records || []);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'البوابة مقفلة حالياً.';
       if (msg.includes('مقفلة')) {
@@ -48,7 +66,7 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [advisorMinistry]);
 
   useEffect(() => {
     loadWorkspace();
@@ -60,6 +78,7 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
     reviewer_note: string
   ) => {
     setNotice('');
+    setError('');
     try {
       await apiRequest(`/api/king-advisor/laws/${id}/stage`, {
         method: 'PATCH',
@@ -70,6 +89,30 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
       onRefreshPublic();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر تحديث المرحلة.');
+    }
+  };
+
+  const handleAddAdvisory = async (e: FormEvent) => {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest('/api/portal/specialization-records', {
+        method: 'POST',
+        body: JSON.stringify({
+          title: advTitle.trim(),
+          details: advDetails.trim(),
+          priority: advPriority,
+          specialization_key: 'advisory',
+          ministry_id: advisorMinistry?.id ?? authUser.ministry_id,
+        }),
+      });
+      setAdvTitle('');
+      setAdvDetails('');
+      setNotice('تم حفظ المذكرة الاستشارية ورفعها في سجل ديوان مستشار الملك.');
+      await loadWorkspace();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر حفظ المذكرة الاستشارية.');
     }
   };
 
@@ -84,12 +127,10 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
           <Lock className="h-6 w-6" />
         </div>
         <h2 className="font-display text-xl font-bold text-neutral-50">
-          بوابة مستشار الملك للشؤون التشريعية والقانونية والوساطة — مقفلة حالياً
+          بوابة مستشار الملك للشؤون التشريعية والقانونية — مقفلة حالياً
         </h2>
         <p className="text-xs text-neutral-400 leading-relaxed">
-          تظل هذه البوابة مقفلة ومخفية حتى صدور القرار الملكي بتعديل الرتبة من 26 (وزير دولة) إلى
-          29 (مستشار الملك) في لوحة إدارة الرتب الخاصة بـ Super Admin، وحينها تتفعل تلقائياً وتبقى
-          مؤسسة وسيط المملكة كمهمة تابعة للمستشار دون الجمع بين رتبتين.
+          تظل هذه البوابة مخصصة للشؤون الاستشارية والتقارير القانونية فقط بدون صلاحيات تعديل الموظفين.
         </p>
       </div>
     );
@@ -98,32 +139,19 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
   const canModify =
     authUser.role === 'supreme_admin' || authUser.rank_level === 29 || authUser.rank_level === 30;
 
-  const handleVerificationDecision = async (id: number, decision: 'approved' | 'rejected') => {
-    setNotice('');
-    setError('');
-    try {
-      await apiRequest(`/api/portal/ministry-verifications/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({
-          decision,
-          reviewer_note: decision === 'approved' ? 'اعتماد ديوان مستشار الملك' : 'رفض من ديوان مستشار الملك',
-        }),
-      });
-      setNotice(decision === 'approved' ? 'تم اعتماد ارتباط الوزارة.' : 'تم رفض طلب الارتباط.');
-      await loadWorkspace();
-      onRefreshPublic();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'تعذر تنفيذ القرار.');
-    }
-  };
-
   return (
     <div className="space-y-8">
-      <div>
-        <p className="text-xs font-semibold text-[#D4AF37]">البوابة الثانية — الملك + مستشارو الملك (29 / 30)</p>
-        <h2 className="font-display text-2xl font-bold text-neutral-50">
+      <div className="rounded-2xl border border-[#D4AF37]/40 bg-gradient-to-l from-[#1B0F2E] via-[#10091B] to-[#060508] p-7">
+        <p className="text-xs font-semibold text-[#D4AF37]">
+          البوابة الثانية — الملك + مستشارو الملك (استشاري وتشريعي فقط — بدون تعديل موظفين)
+        </p>
+        <h2 className="font-display text-2xl font-bold text-neutral-50 mt-1">
           ديوان مستشار الملك / مستشاري الملك
         </h2>
+        <p className="text-xs text-neutral-300 mt-1.5 max-w-2xl leading-relaxed">
+          مراجعة القوانين والتشريعات، رفع التقارير والمذكرات الاستشارية للديوان الملكي، ومتابعة قضايا
+          المجتمع المدني والوساطة دون أي تدخل في تعيينات أو رتب الموظفين.
+        </p>
       </div>
 
       {error && (
@@ -137,58 +165,76 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
         </div>
       )}
 
-      {verifications.filter((v) => v.status === 'pending').length > 0 && (
-        <div className="rounded-xl border border-[#D4AF37]/40 bg-[#120D1A] p-6 space-y-4">
-          <div className="flex items-center gap-2 pb-3 border-b border-[#2D1F45]">
-            <ShieldCheck className="h-4 w-4 text-[#D4AF37]" />
-            <h3 className="font-display text-base font-bold text-neutral-50">
-              إشعارات التحقق من ارتباط الرتبة بالوزارة ({verifications.filter((v) => v.status === 'pending').length})
-            </h3>
-          </div>
-          <div className="space-y-3">
-            {verifications
-              .filter((v) => v.status === 'pending')
-              .map((req) => (
-                <div
-                  key={req.id}
-                  className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4 text-xs"
-                >
-                  <div className="space-y-1">
-                    <p className="font-bold text-neutral-100">
-                      {req.full_name} ·{' '}
-                      <span className="font-mono text-[#D4AF37]">
-                        {req.rank_level === 30 ? 'سري' : req.game_id}
-                      </span>
-                    </p>
-                    <p className="text-amber-300">
-                      {req.full_name} + {req.rank_level === 30 ? 'سري' : req.game_id} + {req.rank_name || `الرتبة ${req.rank_level}`} ({req.rank_level}) + {req.requested_ministry_name} — هل هو فعلاً المسؤول على تلك الوزارة أو التابع لها؟
-                    </p>
-                  </div>
-                  {canModify && (
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleVerificationDecision(req.id, 'approved')}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
-                      >
-                        <CheckCircle2 className="h-3.5 w-3.5" />
-                        <span>موافقة</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleVerificationDecision(req.id, 'rejected')}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-red-500/40 bg-red-950/30 text-red-200 font-semibold cursor-pointer"
-                      >
-                        <XCircle className="h-3.5 w-3.5" />
-                        <span>رفض</span>
-                      </button>
-                    </div>
-                  )}
-                </div>
-              ))}
-          </div>
+      {/* Advisory Reports & Recommendations */}
+      <div className="rounded-xl border border-[#6D28D9]/45 bg-[#120D1A] p-6 space-y-4">
+        <div className="flex items-center gap-2 pb-3 border-b border-[#2D1F45]">
+          <FileText className="h-4 w-4 text-[#D4AF37]" />
+          <h3 className="font-display text-base font-bold text-neutral-50">
+            التقارير والمذكرات الاستشارية ({advisories.length})
+          </h3>
         </div>
-      )}
+
+        {canModify && (
+          <form onSubmit={handleAddAdvisory} className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 space-y-3 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <input
+                type="text"
+                required
+                value={advTitle}
+                onChange={(e) => setAdvTitle(e.target.value)}
+                placeholder="عنوان التقرير / التوصية الاستشارية..."
+                className="sm:col-span-2 rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+              />
+              <select
+                value={advPriority}
+                onChange={(e) => setAdvPriority(e.target.value as 'عادي' | 'مهم' | 'عاجل')}
+                className="rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+              >
+                <option value="عادي">أولوية: عادي</option>
+                <option value="مهم">أولوية: مهم</option>
+                <option value="عاجل">أولوية: عاجل</option>
+              </select>
+            </div>
+            <textarea
+              rows={3}
+              required
+              value={advDetails}
+              onChange={(e) => setAdvDetails(e.target.value)}
+              placeholder="محتوى التوصية القانونية أو الرأي الاستشاري..."
+              className="w-full rounded-lg border border-[#2D1F45] bg-[#120D1A] px-3 py-2 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#6D28D9] hover:bg-[#7C3AED] text-white border border-[#D4AF37]/45 font-bold cursor-pointer"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>توثيق التقرير الاستشاري</span>
+            </button>
+          </form>
+        )}
+
+        {advisories.length === 0 ? (
+          <p className="text-xs text-neutral-400">لا توجد مذكرات استشارية مسجلة حالياً.</p>
+        ) : (
+          <div className="space-y-2.5 text-xs">
+            {advisories.map((adv) => (
+              <div key={adv.id} className="rounded-lg border border-[#2D1F45] bg-[#060508] p-3.5 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-neutral-100">
+                    <span className="font-mono text-[#E2C26D] ml-2">{adv.reference_code}</span>
+                    {adv.title}
+                  </span>
+                  <span className="text-[11px] text-[#D4AF37]">{adv.priority}</span>
+                </div>
+                <p className="text-neutral-300 leading-relaxed">{adv.details}</p>
+                <p className="text-[11px] text-neutral-500">
+                  {adv.created_by_name} · {formatDateAr(adv.created_at)}
+                </p>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Legislative Review Pipeline */}
       <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6 space-y-4">
@@ -267,6 +313,17 @@ export function KingAdvisorPortal({ authUser, onRefreshPublic }: KingAdvisorPort
           ))}
         </div>
       </div>
+
+      {/* Scoped Documents Panel */}
+      <EntityDocumentsPanel
+        authUser={authUser}
+        ministries={ministries}
+        fixedMinistryId={advisorMinistry?.id ?? authUser.ministry_id}
+        fixedScope="advisory"
+        allowUpload={canModify}
+        title="أرشيف وثائق ومذكرات ديوان مستشار الملك"
+        subtitle="رفع وحفظ المذكرات القانونية والاستشارية بصيغ PDF و PNG و JPG و WEBP فقط."
+      />
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { apiRequest, setAuthToken } from './api.ts';
 import { AuthGate } from './components/AuthGate.tsx';
 import { DashboardShell } from './components/DashboardShell.tsx';
 import { Header } from './components/Header.tsx';
+import { HiddenAdminView } from './components/HiddenAdminView.tsx';
 import { PublicPortal } from './components/PublicPortal.tsx';
 import type {
   AdminAnnouncement,
@@ -25,6 +26,7 @@ interface PublicOverviewResponse {
   associations: Association[];
   adminAnnouncements: AdminAnnouncement[];
   customRequestTypes: CustomRequestType[];
+  censusCount?: number;
   settings?: {
     king_advisor_unlocked: boolean;
     portal_banner_title: string;
@@ -32,7 +34,14 @@ interface PublicOverviewResponse {
   };
 }
 
+function checkIsAdminPath(): boolean {
+  if (typeof window === 'undefined') return false;
+  const clean = window.location.pathname.replace(/\/+$/, '');
+  return clean === '/admin';
+}
+
 export default function App() {
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(checkIsAdminPath);
   const [view, setView] = useState<'public' | 'auth' | 'dashboard'>('public');
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
 
@@ -44,12 +53,21 @@ export default function App() {
   const [associations, setAssociations] = useState<Association[]>([]);
   const [adminAnnouncements, setAdminAnnouncements] = useState<AdminAnnouncement[]>([]);
   const [customRequestTypes, setCustomRequestTypes] = useState<CustomRequestType[]>([]);
+  const [censusCount, setCensusCount] = useState(0);
   const [kingAdvisorUnlocked, setKingAdvisorUnlocked] = useState(true);
   const [portalBannerTitle, setPortalBannerTitle] = useState('');
   const [heroBuildingImage, setHeroBuildingImage] = useState('');
 
   const [loadingPublic, setLoadingPublic] = useState(true);
   const [loadError, setLoadError] = useState('');
+
+  useEffect(() => {
+    const onPopState = () => {
+      setIsAdminRoute(checkIsAdminPath());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
 
   const loadPublicData = useCallback(async () => {
     try {
@@ -62,6 +80,7 @@ export default function App() {
       setAssociations(data.associations || []);
       setAdminAnnouncements(data.adminAnnouncements || []);
       setCustomRequestTypes(data.customRequestTypes || []);
+      setCensusCount(data.censusCount || 0);
       setKingAdvisorUnlocked(
         data.settings?.king_advisor_unlocked === undefined ? true : Boolean(data.settings.king_advisor_unlocked),
       );
@@ -79,7 +98,7 @@ export default function App() {
     loadPublicData();
   }, [loadPublicData]);
 
-  const handleRefreshMe = async () => {
+  const handleRefreshMe = useCallback(async () => {
     try {
       const res = await apiRequest<{ user: AuthUser }>('/api/auth/me');
       setAuthUser(res.user);
@@ -88,7 +107,23 @@ export default function App() {
       setAuthUser(null);
       setView('public');
     }
-  };
+  }, []);
+
+  // Automatically sync dynamic rank/ministry permission changes when logged into dashboard
+  useEffect(() => {
+    if (view !== 'dashboard' || !authUser || isAdminRoute) return;
+    const onFocus = () => {
+      handleRefreshMe();
+    };
+    window.addEventListener('focus', onFocus);
+    const timer = window.setInterval(() => {
+      handleRefreshMe();
+    }, 20000);
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(timer);
+    };
+  }, [view, authUser, isAdminRoute, handleRefreshMe]);
 
   const handleNavigateSection = (sectionId: string) => {
     const el = document.getElementById(sectionId);
@@ -102,6 +137,23 @@ export default function App() {
     setAuthUser(null);
     setView('public');
   };
+
+  if (isAdminRoute) {
+    return (
+      <HiddenAdminView
+        ministries={ministries}
+        ranks={ranks}
+        decrees={decrees}
+        onRefreshPublic={loadPublicData}
+        onExitAdmin={() => {
+          window.history.pushState({}, '', '/');
+          setIsAdminRoute(false);
+          setAuthUser(null);
+          setView('public');
+        }}
+      />
+    );
+  }
 
   return (
     <div dir="rtl" className="min-h-screen bg-[#060508] text-neutral-100">
@@ -166,6 +218,7 @@ export default function App() {
               associations={associations}
               adminAnnouncements={adminAnnouncements}
               customRequestTypes={customRequestTypes}
+              initialCensusCount={censusCount}
               authUser={authUser}
               portalBannerTitle={portalBannerTitle}
               heroBuildingImage={heroBuildingImage}

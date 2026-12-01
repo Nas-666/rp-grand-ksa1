@@ -6,22 +6,27 @@ import {
   type Decree,
   type GovRank,
   type Law,
+  type Ministry,
   type MinistryVerificationRequest,
   formatDateAr,
   resolveRankName,
 } from '../types.ts';
+import { EntityDocumentsPanel } from './EntityDocumentsPanel.tsx';
 import { ExportMenu } from './ExportMenu.tsx';
 
 interface RoyalCourtPortalProps {
   authUser: AuthUser;
+  ministries: Ministry[];
   ranks: GovRank[];
   onRefreshPublic: () => void;
 }
 
-export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCourtPortalProps) {
+export function RoyalCourtPortal({ authUser, ministries, ranks, onRefreshPublic }: RoyalCourtPortalProps) {
   const [royalDecrees, setRoyalDecrees] = useState<Decree[]>([]);
   const [leadership, setLeadership] = useState<AuthUser[]>([]);
   const [approvedLaws, setApprovedLaws] = useState<Law[]>([]);
+  const [pendingKingLaws, setPendingKingLaws] = useState<Law[]>([]);
+  const [lawNotes, setLawNotes] = useState<Record<number, string>>({});
   const [verifications, setVerifications] = useState<MinistryVerificationRequest[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -46,6 +51,7 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
           royalDecrees: Decree[];
           supremeLeadership: AuthUser[];
           approvedLaws: Law[];
+          pendingKingLaws?: Law[];
         }>('/api/royal-court/overview'),
         apiRequest<{ requests: MinistryVerificationRequest[] }>('/api/portal/ministry-verifications').catch(
           () => ({ requests: [] }),
@@ -54,6 +60,7 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
       setRoyalDecrees(res.royalDecrees);
       setLeadership(res.supremeLeadership);
       setApprovedLaws(res.approvedLaws);
+      setPendingKingLaws(res.pendingKingLaws || []);
       setVerifications(verRes.requests || []);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'تعذر الوصول إلى الديوان الملكي.');
@@ -65,6 +72,29 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  const handleKingLawDecision = async (id: number, decision: 'approve' | 'reject') => {
+    setNotice('');
+    setError('');
+    try {
+      await apiRequest(`/api/royal-court/laws/${id}/decision`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          decision,
+          note: (lawNotes[id] || '').trim(),
+        }),
+      });
+      setNotice(
+        decision === 'approve'
+          ? 'تمت المصادقة الملكية المبدئية وإحالة القانون إلى مراجعة الإدارة.'
+          : 'تمت إعادة مشروع القانون إلى معالي الوزير المختص مع السبب.',
+      );
+      await loadData();
+      onRefreshPublic();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'تعذر تنفيذ قرار القانون.');
+    }
+  };
 
   const handleVerificationDecision = async (id: number, decision: 'approved' | 'rejected') => {
     setNotice('');
@@ -125,11 +155,11 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
         </div>
 
         <div className="rounded-xl border border-[#D4AF37]/40 bg-[#060508]/90 px-5 py-3.5 text-xs space-y-1">
-          <p className="text-[11px] font-semibold text-[#D4AF37]">قائد منظمة الحكومة</p>
+          <p className="text-[11px] font-semibold text-[#D4AF37]">الولاية الثانية (27/11/2026 - 27/12/2026 · 30 يوماً)</p>
           <p className="font-display text-base font-extrabold text-[#E2C26D]" dir="rtl">
             جلالة الملك <span dir="ltr">Moutaki TOPO</span>
           </p>
-          <p className="text-[11px] text-neutral-400">المقام السيادي الأعلى — الديوان الملكي</p>
+          <p className="text-[11px] text-neutral-300">الشعار: عهد الإنجاز وصناعة المستقبل</p>
         </div>
       </div>
 
@@ -197,6 +227,68 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
           </div>
         </div>
       )}
+
+      {/* Pending King Law Approvals */}
+      <div className="rounded-xl border border-[#D4AF37]/40 bg-[#120D1A] p-6 space-y-4">
+        <div className="flex items-center gap-2 pb-3 border-b border-[#2D1F45]">
+          <ScrollText className="h-4 w-4 text-[#D4AF37]" />
+          <h3 className="font-display text-base font-bold text-neutral-50">
+            مشاريع القوانين المرفوعة لموافقة الملك ({pendingKingLaws.length})
+          </h3>
+        </div>
+        {pendingKingLaws.length === 0 ? (
+          <p className="text-xs text-neutral-400">لا توجد مشاريع قوانين بانتظار موافقة الملك حالياً.</p>
+        ) : (
+          <div className="space-y-3">
+            {pendingKingLaws.map((law) => (
+              <div
+                key={law.id}
+                className="rounded-lg border border-[#2D1F45] bg-[#060508] p-4 space-y-3 text-xs"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <span className="font-mono text-[#D4AF37]">{law.code_number}</span>
+                    <span className="mx-2 text-neutral-500">·</span>
+                    <span className="font-bold text-neutral-100 text-sm">{law.title}</span>
+                  </div>
+                  <span className="text-[11px] text-amber-300 bg-amber-950/40 border border-amber-500/30 px-2.5 py-0.5 rounded">
+                    {law.review_stage || 'بانتظار موافقة الملك'}
+                  </span>
+                </div>
+                <p className="text-neutral-300">{law.summary}</p>
+                <p className="text-neutral-400 leading-relaxed whitespace-pre-line">{law.content}</p>
+                {canIssue && (
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-[#2D1F45]/70">
+                    <input
+                      type="text"
+                      value={lawNotes[law.id] || ''}
+                      onChange={(e) => setLawNotes({ ...lawNotes, [law.id]: e.target.value })}
+                      placeholder="ملاحظة ملكية أو سبب الرفض (إلزامي عند الإرجاع للوزير)..."
+                      className="flex-1 rounded border border-[#2D1F45] bg-[#120D1A] px-3 py-1.5 text-neutral-100 focus:border-[#7C3AED] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleKingLawDecision(law.id, 'approve')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white font-semibold cursor-pointer"
+                    >
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      <span>موافقة الملك (لمراجعة الإدارة)</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleKingLawDecision(law.id, 'reject')}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded border border-red-500/40 bg-red-950/40 text-red-200 font-semibold cursor-pointer"
+                    >
+                      <XCircle className="h-3.5 w-3.5" />
+                      <span>إرجاع للوزير</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
 
       {/* Supreme Leadership Roster (King, Prime Minister, Ombudsman as Minister of State) */}
       <div className="rounded-xl border border-[#2D1F45] bg-[#120D1A] p-6 space-y-4">
@@ -348,6 +440,18 @@ export function RoyalCourtPortal({ authUser, ranks, onRefreshPublic }: RoyalCour
           ))}
         </div>
       </div>
+
+      <EntityDocumentsPanel
+        authUser={authUser}
+        ministries={ministries}
+        fixedMinistryId={
+          ministries.find((m) => m.slug === 'royal-court')?.id ?? authUser.ministry_id
+        }
+        allowUpload={canIssue}
+        canDelete={canIssue}
+        title="أرشيف وثائق الديوان الملكي والمستندات السيادية"
+        subtitle="وثائق الديوان الملكي المحمية (PDF / PNG / JPG / WEBP) — متاحة للديوان الملكي والقيادة العليا فقط."
+      />
     </div>
   );
 }
